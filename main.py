@@ -3,13 +3,13 @@
 Run with python main.py. Bluetooth phone selectable. USB targets the HMD. USB tasks use sudo -A with ksshaskpass.
 Close hides the window. Quit stops monitoring. Local data in ~/.local/share/hmd-dialer.
 """
-__version__ = "0.0.7"
+__version__ = "0.0.8"
 
 import os, time, sqlite3, re, subprocess, threading, sys
 from pathlib import Path
 
 
-PHONE = ''  # Select in Settings
+PHONE = ''  # Selected locally in Settings
 SERVICE = 'org.pipewire.Telephony'
 ROOT = '/org/pipewire/Telephony'
 AG, TRANS, CALL = [SERVICE+'.'+x for x in ('AudioGateway1','AudioGatewayTransport1','Call1')]
@@ -21,7 +21,7 @@ def invoke(path, interface, method, args=None, system=False):
 def objects(path):
     return invoke(path,OM,'GetManagedObjects')[0]
 def snapshot():
-    if not PHONE:return None,"offline",[]
+    if not PHONE:return None,'offline',[]
     for path, data in objects(ROOT).items():
         if data.get(AG,{}).get('Address','').upper()==PHONE:
             calls = [(p,d[CALL]) for p,d in objects(path).items() if CALL in d and d[CALL].get('State')!='disconnected']
@@ -482,10 +482,130 @@ def usb_job(task):
     return result['data']
 
 
+def watch_sms(dev, notify=None):
+    """Bounded metadata-only test. Only the read storage is changed."""
+    def emit(msg):
+        if notify:notify(msg)
+    pending=bytearray()
+    notices=[]
+    def receive():
+        try:chunk=bytes(dev.read(EP_IN,4096,timeout=400))
+        except usb.core.USBTimeoutError:return []
+        if not chunk:
+            time.sleep(.05)
+            return []
+        pending.extend(chunk)
+        if len(pending)>65536:raise RuntimeError('Unexpected USB reply length')
+        lines=[]
+        while b'\n' in pending:
+            raw,_,tail=pending.partition(b'\n')
+            pending[:]=tail
+            line=raw.decode('ascii','replace').strip()
+            event=re.fullmatch(r'\+CMTI:\s*"?([A-Z]{2})"?\s*,\s*(\d{1,6})',line)
+            if event:notices.append(event.groups())
+            else:lines.append(line)
+        return lines
+    def ask(cmd):
+        data=(cmd+'\r').encode('ascii')
+        if dev.write(EP_OUT,data,timeout=3000)!=len(data):raise RuntimeError('Short USB write')
+        end=time.monotonic()+8
+        result=''
+        while time.monotonic()<end:
+            for line in receive():
+                if line=='OK':return result
+                if line.startswith(('ERROR','+CMS ERROR','+CME ERROR')):raise Rejected(cmd+' rejected')
+                if line.startswith(('+CNMI:', '+CPMS:')):result=line.split(':',1)[1].strip()
+        raise RuntimeError(cmd+' timed out')
+    def counts():
+        data=re.findall(r'"(ME|SM)"\s*,\s*(\d+)\s*,\s*(\d+)',ask('AT+CPMS?'))
+        if not data:raise RuntimeError('Cannot verify storage')
+        return data[0][0],{k:int(n) for k,n,_ in data}
+    def config():
+        raw=re.sub(r'\s+','',ask('AT+CNMI?'))
+        if not re.fullmatch(r'[0-3],[0-3],[0-3],[0-2],[01]',raw):
+            raise RuntimeError('Cannot verify notification settings')
+        return raw
+    ask('AT')
+    original=counts()[0]
+    old=config()
+    desired='2,1,'+','.join(old.split(',')[2:])
+    undo=[]
+    try:
+        if original!='ME':
+            undo.append(('AT+CPMS="'+original+'"',lambda:counts()[0]==original))
+            ask('AT+CPMS="ME"')
+        selected,base=counts()
+        if selected!='ME':raise RuntimeError('Phone memory unavailable')
+        enabled=True
+        if old!=desired:
+            undo.append(('AT+CNMI='+old,lambda:config()==old))
+            try:
+                ask('AT+CNMI='+desired)
+                enabled=config()==desired
+            except Rejected:enabled=False
+        notices.clear()
+        hint='Listening + checking storage' if enabled else 'Notifications unavailable · checking storage'
+        emit(hint+' · Send one ordinary test SMS now (90 s).')
+        start=time.monotonic()
+        deadline=start+90
+        poll=start+5
+        increased=None
+        while time.monotonic()<deadline:
+            receive()
+            now=time.monotonic()
+            if now>=poll and not notices:
+                _,current=counts()
+                for k,v in base.items():
+                    if current.get(k,v)>v and not increased:
+                        increased=(k,v,current[k])
+                        deadline=min(deadline,now+8)
+                        emit('Storage increased · Waiting briefly for a USB indication…')
+                if not increased:emit(f'{hint} · {max(0,int(deadline-now))} s left')
+                poll=now+5
+            if notices:
+                k,slot=notices[0]
+                result=f'+CMTI received · {k} slot {slot}'
+                break
+        else:
+            if increased:
+                k,a,b=increased
+                result=f'{k} usage increased from {a} to {b} · No +CMTI observed'
+            else:result='No +CMTI or increase in monitored storage observed'
+    finally:
+        failed=[]
+        for cmd,verify in reversed(undo):
+            try:
+                ask(cmd)
+                if not verify():failed.append(cmd)
+            except Exception:failed.append(cmd)
+        if failed:raise RuntimeError('Restoration unverified. Check '+', '.join(failed))
+    return result+' · Original settings verified'
+
+def monitor_worker(update):
+    helper=next((p for p in ('/usr/bin/ksshaskpass','/usr/bin/ssh-askpass','/usr/bin/lxqt-openssh-askpass') if os.access(p,os.X_OK)),None)
+    if not helper:raise RuntimeError('Install ksshaskpass for the USB password prompt.')
+    cmd=['/usr/bin/sudo','-A','-p','HMD SMS test — password for %p: ','--','/usr/bin/python3','-I',str(SCRIPT),'--usb-worker','monitor']
+    answer=None
+    with subprocess.Popen(cmd,env=dict(os.environ,SUDO_ASKPASS=helper),cwd='/',stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as child:
+        for line in child.stdout:
+            try:item=json.loads(line)
+            except ValueError:continue
+            if 'notice' in item:update(item['notice'])
+            else:answer=item
+    if child.returncode or not answer:raise RuntimeError('USB test stopped. Check sudo permission and phone connection.')
+    if 'error' in answer:raise RuntimeError(answer['error'])
+    return answer['data']
+
+
 def worker_main(key):
+    def notify(msg):
+        try:print(json.dumps(dict(notice=msg)),flush=True)
+        except BrokenPipeError:pass
+
     if os.geteuid()!=0 or not sys.flags.isolated:
         raise SystemExit('Use the desktop app for USB tasks.')
-    tasks={'inbox':probe,'network':network,'airtel':airtel}
+    tasks={'monitor':lambda dev:watch_sms(dev,notify),'inbox':probe,'network':network,'airtel':airtel}
     if key not in tasks: raise SystemExit('Unknown USB task')
     try:
         reply={'data':access(tasks[key])}
@@ -911,7 +1031,6 @@ else:
             self.history=box()
             recent.append(self.history)
             self.setup(panel)
-            if not PHONE and not DEMO:self.stack.set_visible_child_name("settings")
             if DEMO:
                 self.charge=78
                 self.rows,self.usage=self.demo_data()
@@ -923,6 +1042,7 @@ else:
                 GLib.timeout_add(1000,self.demo_tick)
                 return
             self.refresh()
+            if not PHONE:self.navigate('settings')
             self.subscribe_calls()
             GLib.timeout_add(750,self.poll)
             self.poll()
@@ -1193,6 +1313,7 @@ else:
                     if addr!=PHONE:self.phones.append(addr,name+'   '+addr)
                 if PHONE:self.phones.set_active_id(PHONE)
                 elif result:self.phones.set_active(0)
+                else:self.report('Pair your phone in Linux Bluetooth settings, then select Find paired devices.')
             self.background(paired,fill)
         def choose(self):
             if DEMO:return self.report("Demo mode · Hardware disabled")
@@ -1212,8 +1333,8 @@ else:
         def connect_device(self):
             if DEMO:return self.report("Demo mode · Hardware disabled")
             if not PHONE:
-                self.stack.set_visible_child_name('settings')
-                return self.report('Choose your paired phone in Settings.')
+                self.navigate('settings')
+                return self.report('Choose your paired phone and click Use selected.')
             self.background(connect_phone)
         def sounds(self):
             if DEMO:return self.report("Demo mode · Hardware disabled")
@@ -1465,6 +1586,9 @@ else:
                 b=button(title,lambda:self.startusb(fn),'suggested-action')
                 self.usbbuttons.append(b)
                 return b
+            self.monitor_info=label('Temporarily enables stored SMS alerts and checks slot counts. Does not read messages. Keep USB connected until finished.','caption')
+            sms.append(taskbutton('Test incoming SMS · 90 seconds',watch_sms))
+            sms.append(self.monitor_info)
             sms.append(label('Read messages','title-2'))
             sms.append(label('Phone memory · Newest first · Verified parts are joined in SMS sequence order.','caption'))
             row=box(False)
@@ -1503,15 +1627,22 @@ else:
             net.append(label('USB requires PC Connecting mode. Wired internet can stay off. Close other USB test scripts before connecting.','caption'))
         def startusb(self,task):
             if DEMO:
+                if task is watch_sms:
+                    self.monitor_info.set_text('Demo only · Simulated +CMTI received in phone memory')
+                    return
                 sample=[('Operator','Sample network'),('LTE registration','Home'),('LTE signal','RSRP -97 dBm'),('IMS registration','Registered'),('Packet service','Attached')]
                 result=self.demo_data() if task is probe else sample if task is network else 'Demo mode · No USSD request sent'
                 return self.finishusb(task,result,None)
             if self.busy:return
             self.busy=True
+            if task is watch_sms:self.monitor_info.set_text("Preparing USB test… Wait for the send prompt.")
             for b in self.usbbuttons+[self.quit]:b.set_sensitive(False)
             self.progress.set_text('USB · Approve sudo if prompted. Keep the cable connected.')
             def worker():
-                try: result=usb_job(task)
+                try:
+                    if task is watch_sms:
+                        result=monitor_worker(lambda text:GLib.idle_add(self.monitor_info.set_text,text))
+                    else:result=usb_job(task)
                 except Exception as e:
                     msg=str(e)
                     GLib.idle_add(self.finishusb,task,None,msg)
@@ -1520,6 +1651,10 @@ else:
         def finishusb(self,task,result,error):
             self.busy=False
             for b in self.usbbuttons+[self.quit]:b.set_sensitive(True)
+            if task is watch_sms:
+                self.monitor_info.set_text(error or result)
+                if not error and result.startswith('+CMTI received'):
+                    app.send_notification('sms-test',Gio.Notification.new('HMD · Stored SMS indication received'))
             if error is not None:
                 self.progress.set_text('USB · '+(error or 'Request failed'))
                 return
@@ -1901,7 +2036,7 @@ else:
             self.last_fail=0
             self.gateway=path
             charge='' if self.charge is None else f'  ·  {self.charge}%'
-            self.status.set_text(('Bluetooth connected'+charge+'  ·  Audio '+transport) if path else 'Connect HMD Touch 4G in Bluetooth settings')
+            self.status.set_text(('Bluetooth connected'+charge+'  ·  Audio '+transport) if path else ('Connect your phone via Bluetooth' if PHONE or DEMO else 'Select a paired phone in Settings'))
             self.dial.set_sensitive(bool(path and not calls))
             self.controls.set_visible(bool(calls))
             self.active_info.set_visible(bool(calls))

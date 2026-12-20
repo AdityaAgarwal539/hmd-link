@@ -1,0 +1,12 @@
+name: Python checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y python3-gi
+      - run: /usr/bin/python3 -m py_compile main.py
+      - run: /usr/bin/python3 -m unittest discover -s tests -v
