@@ -1,8 +1,8 @@
-# HMD Dialer Plus
+# HMD Companion
 
-**Version 0.0.5** · Linux · Python · [MIT license](LICENSE)
+**Version 0.0.6** · Linux · Python · [MIT license](LICENSE)
 
-Added call overlays, audio controls, recording, contact profiles, phonebook import and a tray menu. This historical build uses PipeWire Telephony for Bluetooth calls.
+Introduced HMD Companion with a dashboard, conversations, masked verification codes, local backups and demo mode. This historical build uses PipeWire Telephony for Bluetooth calls.
 
 ## Setup
 
@@ -13,6 +13,8 @@ Pair your phone in Linux Bluetooth settings, then launch the app and select your
 ```bash
 python3 main.py
 ```
+
+Run `python3 main.py --demo` to try sample data without a phone.
 
 For USB features, choose **PC Connecting** on the HMD Touch 4G. Keep the cable connected until settings restoration finishes.
 

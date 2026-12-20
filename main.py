@@ -3,7 +3,7 @@
 Run with python main.py. Bluetooth phone selectable. USB targets the HMD. USB tasks use sudo -A with ksshaskpass.
 Close hides the window. Quit stops monitoring. Local data in ~/.local/share/hmd-dialer.
 """
-__version__ = "0.0.5"
+__version__ = "0.0.6"
 
 import os, time, sqlite3, re, subprocess, threading, sys
 from pathlib import Path
@@ -748,8 +748,13 @@ else:
     from gi.repository import Gtk,Adw,Gdk
     def pad(w,n):
         for side in ("start","end","top","bottom"):getattr(w,"set_margin_"+side)(n)
-    GLib.set_application_name('HMD Dialer')
+    DEMO='--demo' in sys.argv
+    if DEMO:sys.argv.remove('--demo')
+    GLib.set_application_name('HMD Companion')
     folder=Path.home()/'.local/share/hmd-dialer'
+    if DEMO:
+        sandbox=tempfile.TemporaryDirectory()
+        folder=Path(sandbox.name)
     folder.mkdir(mode=0o700,parents=True,exist_ok=True)
     os.umask(0o077)
     old_database=(folder/'calls.db').is_file()
@@ -765,7 +770,7 @@ else:
     migrate(db)
     saved=db.execute("SELECT value FROM preferences WHERE key='phone'").fetchone()
     if saved and re.fullmatch(r'(?:[0-9A-F]{2}:){5}[0-9A-F]{2}',saved[0]):PHONE=saved[0]
-    app=Adw.Application(application_id='local.hmd.Dialer')
+    app=Adw.Application(application_id='local.hmd.CompanionDemo' if DEMO else 'local.hmd.Dialer')
     def button(text,fn,style=None):
         b=Gtk.Button(label=text)
         b.connect('clicked',lambda *_:fn())
@@ -779,7 +784,7 @@ else:
         return l
     class Dialer:
         def __init__(self):
-            self.win=Adw.ApplicationWindow(application=app,title='HMD Dialer Plus',default_width=750,default_height=800)
+            self.win=Adw.ApplicationWindow(application=app,title='HMD Companion',default_width=1080,default_height=790)
             self.win.set_hide_on_close(True)
             self.win.set_icon_name('call-start-symbolic')
             self.win.add_css_class('hmd')
@@ -789,10 +794,12 @@ else:
             self.charge=None
             self.next_check=0
             self.last_num=''
+            self.demo_seeded=False
+            self.thread=None
             main=box()
             self.win.set_content(main)
             css=Gtk.CssProvider()
-            css.load_from_data(b'.hmd .keypad button {border-radius: 18px; font-weight: 600;} .hmd .keypad .suggested-action {background: #087a58; color: white;} .hmd .keypad entry {border-radius: 16px; padding: 10px;} .hmd .keypad {margin: 10px 40px;}')
+            css.load_from_data(b'.hmd .hero {background:linear-gradient(115deg,#113a41,#116d63);color:white;border-radius:22px;padding:24px;} .hmd .bubble {border-radius:16px;padding:15px;background:alpha(#29a98a,.12);} .hmd .navigation {background:alpha(#578d8a,.08);padding:12px;} .hmd .workspace {padding:6px 14px;} .hmd .keypad .keypad button {border-radius: 18px; font-weight: 600;} .hmd .keypad .suggested-action {background: #087a58; color: white;} .hmd .keypad entry {border-radius: 16px; padding: 10px;} .hmd .keypad {margin: 10px 40px;}')
             Gtk.StyleContext.add_provider_for_display(self.win.get_display(),css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             bar=Adw.HeaderBar()
             main.append(bar)
@@ -802,11 +809,27 @@ else:
             self.quit=button('Quit',app.quit)
             bar.pack_end(self.quit)
             self.status=label('Connecting…','dim-label')
-            main.append(self.status)
+            bodyrow=box(False)
+            bodyrow.set_vexpand(True)
+            main.append(bodyrow)
+            rail=box()
+            rail.set_size_request(195,-1)
+            rail.add_css_class('navigation')
+            bodyrow.append(rail)
+            toggle=Gtk.ToggleButton(icon_name='sidebar-show-symbolic',active=True)
+            toggle.connect('toggled',lambda w:rail.set_visible(w.get_active()))
+            bar.pack_start(toggle)
+            rail.append(label('HMD Companion','title-3'))
+            rail.append(label('DEMO MODE' if DEMO else 'Device workspace','caption'))
+            main=box()
+            main.set_hexpand(True)
+            bodyrow.append(main)
+            bar.set_title_widget(self.status)
             self.title=label('HMD Touch 4G','title-2')
             self.detail=label()
-            main.append(self.title)
-            main.append(self.detail)
+            self.active_info=label('','heading')
+            main.append(self.active_info)
+            self.active_info.set_visible(False)
             self.controls=box(False)
             self.controls.set_homogeneous(True)
             self.controls.set_margin_start(14)
@@ -819,21 +842,28 @@ else:
             self.rec=button('Record',self.record)
             for b in (self.answer,self.end,self.mute,self.audio,self.rec): self.controls.append(b)
             self.controls.set_visible(False)
-            self.message=label('Close to keep listening for calls. Quit to stop.','caption')
+            self.message=label('Demo · No phone connection. Quit to discard sample data.' if DEMO else 'Close to keep listening for calls. Quit to stop.','caption')
             main.append(self.message)
             self.stack=Gtk.Stack(vexpand=True,transition_type=Gtk.StackTransitionType.CROSSFADE)
-            switch=Gtk.StackSwitcher(stack=self.stack,halign=Gtk.Align.CENTER)
-            main.append(switch)
             main.append(self.stack)
+            sidebar=Gtk.StackSidebar(stack=self.stack,vexpand=True)
+            rail.append(sidebar)
+            self.stack.connect('notify::visible-child-name',lambda w,*_:self.listfiles() if w.get_visible_child_name()=='backups' and hasattr(self,'files') else None)
             self.pages=[]
-            for key,title in [('dial','Keypad'),('contacts','Contacts'),('recent','Recents'),('sms','Messages'),('net','Network'),('settings','Settings')]:
+            pages=[('home','Home','go-home-symbolic'),('dial','Keypad','call-start-symbolic'),('recent','Calls','document-open-recent-symbolic'),('contacts','Contacts','avatar-default-symbolic'),('sms','Messages','mail-unread-symbolic'),('codes','OTP centre','dialog-password-symbolic'),('net','Network','network-cellular-signal-good-symbolic'),('backups','Backups','drive-harddisk-symbolic'),('settings','Settings','preferences-system-symbolic')]
+            for key,title,icon in pages:
                 page=box()
-                for side in ['top','bottom','start','end']: getattr(page,'set_margin_'+side)(16)
+                page.add_css_class('workspace')
+                pad(page,12)
+                page.append(self.heading(title,'title-1'))
                 scroll=Gtk.ScrolledWindow(child=page,hscrollbar_policy=Gtk.PolicyType.NEVER)
-                self.stack.add_titled(scroll,key,title)
+                item=self.stack.add_titled(scroll,key,title)
+                item.set_icon_name(icon)
                 self.pages.append(page)
-            dial,contacts,recent,sms,net,panel=self.pages
+            home,dial,recent,contacts,sms,codes,net,backups,panel=self.pages
             dial.add_css_class('keypad')
+            self.dashboard(home,codes,backups)
+            if DEMO:rail.append(button('Simulate call',lambda:self.show('/demo','idle',[('/sample',dict(State='incoming',LineIdentification='10001'))]) if not self.call else None))
             self.tools(sms,net)
             row=box(False)
             self.number=Gtk.Entry(placeholder_text='Phone number',hexpand=True,xalign=.5)
@@ -872,10 +902,203 @@ else:
             self.history=box()
             recent.append(self.history)
             self.setup(panel)
-            if not PHONE:self.stack.set_visible_child_name("settings")
+            if not PHONE and not DEMO:self.stack.set_visible_child_name("settings")
+            if DEMO:
+                self.charge=78
+                self.rows,self.usage=self.demo_data()
+                self.refresh()
+                self.render()
+                self.refresh_messages()
+                self.startusb(network)
+                self.show('/demo','idle',[])
+                GLib.timeout_add(1000,self.demo_tick)
+                return
             self.refresh()
             GLib.timeout_add(750,self.poll)
             self.poll()
+        def navigate(self,key):
+            self.stack.set_visible_child_name(key)
+            if key=="backups":self.listfiles()
+        def heading(self,text,style='title-3'):
+            w=label(text,style)
+            w.set_xalign(0)
+            return w
+        def dashboard(self,home,codes,backups):
+            self.usage='No SMS snapshot'
+            self.signal='No network snapshot'
+            self.last_sms=''
+            hero=box()
+            hero.add_css_class('hero')
+            hero.append(self.heading('DEMO   /   SAMPLE DATA' if DEMO else 'MY DEVICE','caption'))
+            hero.append(self.heading('HMD Touch 4G','title-1'))
+            self.summary= self.heading('')
+            hero.append(self.summary)
+            self.title.set_xalign(0)
+            self.detail.set_xalign(0)
+            hero.append(self.title)
+            hero.append(self.detail)
+            home.append(hero)
+            quick=box(False)
+            quick.set_homogeneous(True)
+            for title,fn in [('Open keypad',lambda:self.navigate('dial')),('Load SMS',lambda:self.startusb(probe)),('Check signal',lambda:self.startusb(network))]:
+                b=button(title,fn)
+                b.add_css_class('pill')
+                quick.append(b)
+            home.append(quick)
+            tiles=box(False)
+            tiles.set_homogeneous(True)
+            self.tiles=[]
+            for caption,key in [('Calls','recent'),('Contacts','contacts'),('Read SMS','sms')]:
+                b=button('',lambda key=key:self.navigate(key))
+                inside=box()
+                pad(inside,10)
+                inside.append(self.heading(caption,'dim-label'))
+                metric=self.heading('—','title-1')
+                inside.append(metric)
+                self.tiles.append(metric)
+                b.set_child(inside)
+                b.add_css_class('card')
+                tiles.append(b)
+            home.append(tiles)
+            self.storage_info=self.heading('','dim-label')
+            home.append(self.storage_info)
+            self.storage_bar=Gtk.ProgressBar()
+            home.append(self.storage_bar)
+            home.append(self.heading('Recent activity'))
+            self.timeline=box()
+            home.append(self.timeline)
+            codes.append(self.heading('From previously read SMS. Check the timestamp before use. Copying shares a code with the system clipboard.','dim-label'))
+            self.codecards=box()
+            codes.append(self.codecards)
+            backups.append(self.heading('Local snapshots'))
+            backups.append(self.heading('Save loaded SMS as plaintext JSON. Private messages and codes are included. The database backup covers local contacts, settings and calls.','dim-label'))
+            backups.append(button('Save loaded messages',lambda:self.backup() if self.rows else self.report('Load messages first.')))
+            backups.append(button('Back up contacts and calls',self.dbcopy))
+            backups.append(button('Open data folder',lambda:subprocess.Popen(['xdg-open',str(folder)])))
+            self.files=box()
+            backups.append(self.files)
+            self.listfiles()
+        def listfiles(self):
+            self.empty(self.files)
+            for path in sorted([*folder.glob('*.sqlite'),*folder.glob('*.json'),*folder.glob('*.wav')],key=lambda f:f.stat().st_mtime,reverse=True)[:25]:
+                if path.name in ('ring.wav','back.wav'):continue
+                self.files.append(self.heading(path.name+'   ·   '+str(path.stat().st_size//1024)+' KB','caption'))
+        def dbcopy(self):
+            path=folder/time.strftime('contacts-calls-%Y%m%d-%H%M%S.sqlite')
+            if path.exists():return
+            try:
+                dst=sqlite3.connect(path)
+                try:db.backup(dst)
+                finally:dst.close()
+                self.listfiles()
+                self.report('Backup saved in '+str(folder))
+            except (OSError,sqlite3.Error) as e:self.report(e)
+        def empty(self,w):
+            while w.get_first_child():w.remove(w.get_first_child())
+        def overview(self):
+            if not hasattr(self,'timeline'):return
+            self.summary.set_text(self.signal)
+            counts=[db.execute('SELECT count(*) FROM calls').fetchone()[0],len(self.names),len(self.rows)]
+            for w,c in zip(self.tiles,counts):w.set_text(str(c))
+            self.storage_info.set_text(self.usage+'  '+self.last_sms)
+            match=re.search(r'(\d+)/(\d+)',self.usage)
+            self.storage_bar.set_visible(bool(match))
+            if match:self.storage_bar.set_fraction(min(1,int(match[1])/max(1,int(match[2]))))
+            self.empty(self.timeline)
+            events=[]
+            for n,k,t,sec in list(self.logs())[:8]:
+                try:stamp=datetime.datetime.strptime(t,'%d %b %Y   %H:%M').timestamp()
+                except ValueError:stamp=0
+                events.append((stamp,self.names.get(n,n) or 'Private',k+duration(sec),t,lambda n=n:self.profile(n)))
+            for r in self.rows[:8]:
+                n=r['sender']
+                events.append((datekey(r['stamp']),self.names.get(n,n),'SMS',r['stamp'],lambda n=n:self.open_thread(n)))
+            if not events:self.timeline.append(self.heading('Call history and loaded messages will appear here.','dim-label'))
+            for _,name,kind,t,fn in sorted(events,key=lambda e:e[0],reverse=True)[:6]:
+                b=button('',fn,'flat')
+                line=box(False)
+                lhs=self.heading(name[:24]+'   ·   '+kind,'heading')
+                lhs.set_hexpand(True)
+                line.append(lhs)
+                line.append(label(t,'caption'))
+                b.set_child(line)
+                self.timeline.append(b)
+        def refresh_messages(self):
+            self.empty(self.codecards)
+            matches=[(r,code_for(r['text'])) for r in self.rows if not r.get('check') and code_for(r['text'])]
+            if not matches:self.codecards.append(self.heading('No matching codes in loaded messages.','dim-label'))
+            for r,c in matches[:30]:
+                line=box(False)
+                line.add_css_class('bubble')
+                desc=self.heading(r['sender']+'   ·   '+r['stamp'])
+                desc.set_hexpand(True)
+                line.append(desc)
+                code=label('•'*len(c),'title-3')
+                line.append(code)
+                def reveal(code=code,c=c):
+                    code.set_text(c if code.get_text()!=c else '•'*len(c))
+                line.append(button('Reveal / hide',reveal))
+                line.append(button('Copy',lambda c=c:self.win.get_clipboard().set(c)))
+                self.codecards.append(line)
+            self.overview()
+        def open_thread(self,sender):
+            self.query.set_text('')
+            self.otp.set_active(False)
+            self.problem.set_active(False)
+            self.thread=sender
+            self.navigate('sms')
+            self.render()
+        def back_threads(self):
+            self.thread=None
+            self.render()
+        def conversation_list(self,rows):
+            groups={}
+            for r in rows:groups.setdefault(r['sender'],[]).append(r)
+            self.more.set_visible(len(groups)>self.limit)
+            self.count.set_text(f'{len(groups)} conversations  ·  {len(rows)} matching messages')
+            if not groups:self.listing.append(self.heading('Load previously read messages or adjust the filters.','dim-label'))
+            for sender,group in list(groups.items())[:self.limit]:
+                first=group[0]
+                card=button('',lambda sender=sender:self.open_thread(sender),'flat')
+                line=box(False)
+                face=Adw.Avatar(size=42,show_initials=True)
+                self.avatar(face,sender)
+                line.append(face)
+                info=box()
+                info.set_hexpand(True)
+                info.append(self.heading(self.names.get(sender,sender) or 'Unknown','heading'))
+                preview='Possible verification code' if code_for(first['text']) else ' '.join(first['text'].split())[:64]
+                info.append(self.heading(preview or 'Unknown encoding','dim-label'))
+                line.append(info)
+                line.append(label(first['stamp'][:8]+'   ·   '+str(len(group)),'caption'))
+                card.set_child(line)
+                self.listing.append(card)
+        def demo_data(self):
+            if not self.demo_seeded:
+                self.demo_seeded=True
+                with db:
+                    db.executemany('INSERT INTO contacts VALUES (?,?)',[('10001','Demo One'),('10002','Demo Two'),('10003','Demo Three')])
+                    for i,(n,k) in enumerate([('10001','Incoming'),('10003','Missed'),('10002','Outgoing')]):
+                        db.execute('INSERT INTO calls VALUES(?,?,?)',(n,k,time.strftime('%d %b %Y   %H:%M',time.localtime(time.time()-3600*(i+1)))))
+            rows=[]
+            for i,(n,t) in enumerate([('10001','See you by the library at six.'),('DEMO','Your verification code is 000000.'),('10002','नमस्ते! कल मिलते हैं।'),('10001','Could you bring the book?'),('RAIL','Your train leaves at 07:45 tomorrow.')]):
+                stamp=time.strftime('%y/%m/%d,%H:%M:%S+00',time.gmtime(time.time()-1800-i*2400))
+                rows.append(dict(sender=n,text=t,slot=i+1,stamp=stamp,kind='hex UTF-8',raw=t.encode().hex().encode().hex()))
+            return rows,'5/300 slots used · Sample data'
+        def demo_tick(self):
+            if self.call and self.state=='active':
+                self.show('/demo','active',[('/sample',dict(State='active',LineIdentification=self.last_num))])
+            return True
+        def demo_action(self,method):
+            if method=='Dial':
+                try:self.last_num=clean(self.number.get_text())
+                except ValueError as e:return self.report(e)
+                self.show('/demo','active',[('/sample',dict(State='active',LineIdentification=self.last_num))])
+            elif method=='Hangup':self.show('/demo','idle',[])
+            elif method=='Answer':
+                self.last_num='10001'
+                self.show('/demo','active',[('/sample',dict(State='active',LineIdentification='10001'))])
+            else:self.report('Demo mode · Hardware controls disabled')
         def setup(self,panel):
             self.prefs=dict(db.execute('SELECT key,value FROM preferences'))
             self.journal=Journal(db)
@@ -930,6 +1153,10 @@ else:
             panel.append(row)
             self.traylabel=label('Tray · Starting…','caption')
             panel.append(self.traylabel)
+            if DEMO:
+                self.traylabel.set_text('Demo mode · Hardware and tray are disabled.')
+                self.prefs.update(ring='0',back='0',transfer='0')
+                return
             self.starttray()
             self.devices()
             self.sounds()
@@ -948,6 +1175,7 @@ else:
         def report(self,msg):
             self.message.set_text(str(msg))
         def devices(self):
+            if DEMO:return self.report("Demo mode · Hardware disabled")
             def fill(result):
                 self.phones.remove_all()
                 if PHONE:self.phones.append(PHONE,(result.get(PHONE) or ('','Current phone'))[1]+'   '+PHONE)
@@ -957,6 +1185,7 @@ else:
                 elif result:self.phones.set_active(0)
             self.background(paired,fill)
         def choose(self):
+            if DEMO:return self.report("Demo mode · Hardware disabled")
             global PHONE
             addr=self.phones.get_active_id()
             if not addr or self.call or self.working or self.reading:
@@ -971,11 +1200,13 @@ else:
                 self.poll()
             self.report('Selected '+PHONE)
         def connect_device(self):
+            if DEMO:return self.report("Demo mode · Hardware disabled")
             if not PHONE:
                 self.stack.set_visible_child_name('settings')
                 return self.report('Choose your paired phone in Settings.')
             self.background(connect_phone)
         def sounds(self):
+            if DEMO:return self.report("Demo mode · Hardware disabled")
             def fill(options):
                 self.syncing=True
                 for widget,choices,key in zip((self.outputs,self.inputs),options,('speaker','mic')):
@@ -1027,6 +1258,7 @@ else:
             threading.Thread(target=work,daemon=True).start()
             return True
         def testtone(self):
+            if DEMO:return self.report("Demo mode · Hardware disabled")
             if not self.call:
                 self.play('ring')
                 GLib.timeout_add(1400,self.testend)
@@ -1041,7 +1273,7 @@ else:
             if self.player and self.player.poll() is None:self.player.terminate()
             self.player=None
             self.tone=kind
-            if kind:
+            if kind and not DEMO:
                 try:
                     path=tone_file(kind)
                     def again():
@@ -1096,6 +1328,7 @@ else:
         def stoprecord(self):
             if self.recorder:self.recorder.stop.set()
         def record(self):
+            if DEMO:return self.report("Demo mode · Hardware disabled")
             if self.recorder:return self.stoprecord()
             if self.state!='active':return
             call=self.call
@@ -1214,7 +1447,7 @@ else:
             self.rows=[]
             self.busy=False
             self.usbbuttons=[]
-            self.progress=label('USB · Select PC Connecting on the HMD','caption')
+            self.progress=label('Sample data only' if DEMO else 'USB · Select PC Connecting on the HMD','caption')
             self.stack.get_parent().append(self.progress)
             self.progress.set_margin_bottom(10)
             def taskbutton(title,fn):
@@ -1258,6 +1491,10 @@ else:
             net.append(taskbutton('Request my number  ·  *282#',airtel))
             net.append(label('USB requires PC Connecting mode. Wired internet can stay off. Close other USB test scripts before connecting.','caption'))
         def startusb(self,task):
+            if DEMO:
+                sample=[('Operator','Sample network'),('LTE registration','Home'),('LTE signal','RSRP -97 dBm'),('IMS registration','Registered'),('Packet service','Attached')]
+                result=self.demo_data() if task is probe else sample if task is network else 'Demo mode · No USSD request sent'
+                return self.finishusb(task,result,None)
             if self.busy:return
             self.busy=True
             for b in self.usbbuttons+[self.quit]:b.set_sensitive(False)
@@ -1278,9 +1515,16 @@ else:
             msg='Updated '+time.strftime('%H:%M:%S')
             if task is probe:
                 self.rows,usage=result
+                self.usage=usage
+                self.thread=None
+                self.last_sms=' · '+time.strftime('%H:%M')
+                self.refresh_messages()
                 msg+='  ·  '+usage+f'  ·  {sum(not r["text"] for r in self.rows)} without text'
                 self.render()
             elif task is network:
+                info=dict(result)
+                self.signal='   ·   '.join(info.get(k,'—') for k in ('Operator','LTE signal','IMS registration'))+'   ·   '+time.strftime('%H:%M')
+                self.overview()
                 while self.stats.get_first_child(): self.stats.remove(self.stats.get_first_child())
                 for name,value in result:
                     item=Adw.ActionRow(title=name,subtitle=GLib.markup_escape_text(value))
@@ -1289,6 +1533,10 @@ else:
             self.progress.set_text(msg)
         def clearview(self):
             self.rows=[]
+            self.thread=None
+            self.usage='No SMS snapshot'
+            self.last_sms=''
+            self.refresh_messages()
             self.query.set_text('')
             self.render()
         def backup(self):
@@ -1296,6 +1544,7 @@ else:
                 dest=folder/time.strftime('read-sms-%Y%m%d-%H%M%S.json')
                 with os.fdopen(os.open(dest,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600),'w',encoding='utf8') as f:
                     json.dump(self.rows,f,ensure_ascii=False,indent=2)
+                self.listfiles()
                 self.progress.set_text('Unencrypted backup saved to '+str(dest))
             except OSError as e:self.progress.set_text(str(e))
         def extend(self):
@@ -1308,11 +1557,20 @@ else:
             rows=[r for r in self.rows if q in (r['sender']+' '+r['text']).casefold() and
                   (not self.otp.get_active() or code_for(r['text'])) and
                   (not self.problem.get_active() or r.get('check') or r['kind'] not in ('hex UTF-8','plain UTF-8','UCS-2'))]
+            if self.thread is None:return self.conversation_list(rows)
+            sender=self.thread
+            row=box(False)
+            row.append(button('All conversations',self.back_threads))
+            row.append(self.heading(self.names.get(sender,sender),'heading'))
+            if re.fullmatch(r'\+?[0-9]{1,15}',sender):row.append(button('Open keypad',lambda:self.select(sender)))
+            self.listing.append(row)
+            rows=[r for r in rows if r['sender']==sender]
             self.count.set_text(f'{len(rows)} matches  ·  {len(self.rows)} loaded')
             self.more.set_visible(len(rows)>limit)
             for r in rows[:limit]:
                 card=box()
-                frame=Gtk.Frame(child=card)
+                frame=card
+                frame.add_css_class("bubble")
                 for side in ('top','bottom','start','end'):getattr(card,'set_margin_'+side)(12)
                 head=label(r['sender'] or 'Unknown','heading')
                 head.set_xalign(0)
@@ -1348,6 +1606,7 @@ else:
             n=self.number.get_text()
             self.number.set_text(n[:-1] if k=='⌫' else n+k)
         def sound(self):
+            if DEMO:return self.report("Demo mode · Hardware disabled")
             try: subprocess.Popen(['pavucontrol'])
             except OSError: self.message.set_text('Install pavucontrol to select audio devices.')
             else: self.message.set_text('During a call choose Speaker under Playback and Digital Microphone under Recording.')
@@ -1365,6 +1624,7 @@ else:
             self.number.set_text(n)
             self.stack.set_visible_child_name('dial')
         def book(self):
+            if DEMO:return self.report("Demo mode · Hardware disabled")
             if not PHONE:return self.report('Select a phone in Settings first.')
             self.bookbtn.set_sensitive(False)
             self.report('Allow phonebook access on the phone if prompted.')
@@ -1481,6 +1741,7 @@ else:
         def refresh(self):
             self.names=dict(db.execute('SELECT number,name FROM contacts ORDER BY name COLLATE NOCASE'))
             self.people_view()
+            self.overview()
             while self.history.get_first_child():self.history.remove(self.history.get_first_child())
             for i,(n,kind,date,seconds) in enumerate(self.logs()):
                 if i>=100:break
@@ -1495,6 +1756,7 @@ else:
                     row.append(button('Redial',lambda n=n:self.call_number(n)))
                 self.history.append(row)
         def run(self,method):
+            if DEMO:return self.demo_action(method)
             if self.working:return
             if method in ('Mute','Hangup'):self.stoprecord()
             decline=method=='Hangup' and self.state=='incoming'
@@ -1514,6 +1776,7 @@ else:
             self.message.set_text(msg)
             self.poll()
         def poll(self):
+            if DEMO:return False
             if not self.reading:
                 self.reading=True
                 def worker():
@@ -1546,6 +1809,7 @@ else:
             self.status.set_text(('Bluetooth connected'+charge+'  ·  Audio '+transport) if path else 'Connect HMD Touch 4G in Bluetooth settings')
             self.dial.set_sensitive(bool(path and not calls))
             self.controls.set_visible(bool(calls))
+            self.active_info.set_visible(bool(calls))
             if self.journal.update(calls,self.last_num,not path):self.refresh()
             p,d=calls[0] if calls else (None,{})
             state=d.get('State','')
@@ -1563,11 +1827,11 @@ else:
                 note=Gio.Notification.new('Incoming call')
                 note.set_body(who)
                 note.set_priority(Gio.NotificationPriority.URGENT)
-                app.send_notification('ring',note)
+                if not DEMO:app.send_notification('ring',note)
                 if self.prefs["overlay"]!="1":self.win.present()
             if not incoming and self.alert:
                 self.alert=None
-                app.withdraw_notification('ring')
+                if not DEMO:app.withdraw_notification('ring')
             if state=='active' and self.start is None:self.start=time.monotonic()
             elapsed=int(time.monotonic()-self.start) if self.start else 0
             timer=f'   {elapsed//60:02d}:{elapsed%60:02d}' if self.start else ''
@@ -1577,6 +1841,7 @@ else:
             self.end.set_label('Reject' if incoming else 'End')
             self.mute.set_visible(state=='active')
             self.audio.set_visible(state=='active' and transport=='idle')
+            self.active_info.set_text(who+'   ·   '+state.capitalize()+timer)
             self.display_call(p,n,state,who,timer)
             if state=='active' and transport=='idle' and not self.transfer_once and self.prefs['transfer']=='1' and not self.working:
                 self.transfer_once=True
