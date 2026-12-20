@@ -1,8 +1,8 @@
 # HMD Companion
 
-**Version 0.0.6** · Linux · Python · [MIT license](LICENSE)
+**Version 0.0.7** · Linux · Python · [MIT license](LICENSE)
 
-Introduced HMD Companion with a dashboard, conversations, masked verification codes, local backups and demo mode. This historical build uses PipeWire Telephony for Bluetooth calls.
+Added call-end event handling, stale polling protection and a manual Bluetooth reconnect option. This historical build uses PipeWire Telephony for Bluetooth calls.
 
 ## Setup
 

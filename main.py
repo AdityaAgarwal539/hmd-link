@@ -3,7 +3,7 @@
 Run with python main.py. Bluetooth phone selectable. USB targets the HMD. USB tasks use sudo -A with ksshaskpass.
 Close hides the window. Quit stops monitoring. Local data in ~/.local/share/hmd-dialer.
 """
-__version__ = "0.0.6"
+__version__ = "0.0.7"
 
 import os, time, sqlite3, re, subprocess, threading, sys
 from pathlib import Path
@@ -24,7 +24,7 @@ def snapshot():
     if not PHONE:return None,"offline",[]
     for path, data in objects(ROOT).items():
         if data.get(AG,{}).get('Address','').upper()==PHONE:
-            calls = [(p,d[CALL]) for p,d in objects(path).items() if CALL in d]
+            calls = [(p,d[CALL]) for p,d in objects(path).items() if CALL in d and d[CALL].get('State')!='disconnected']
             calls.sort(key=lambda c:c[1].get('State')!='incoming')
             return path,data.get(TRANS,{}).get('State','unknown'),calls
     return None,'offline',[]
@@ -527,6 +527,8 @@ class Journal:
         with self.conn as c:
             for path in set(self.live)-set(dict(calls)):
                 rid,start,kind=self.live.pop(path)
+                if kind=='Outgoing' and start is None:
+                    c.execute('UPDATE calls SET kind=? WHERE rowid=?',('Interrupted' if lost else 'Outgoing · unanswered',rid))
                 if kind=='Incoming' and start is None:
                     c.execute('UPDATE calls SET kind=? WHERE rowid=?',('Interrupted' if lost else 'Missed',rid))
                 if start is not None:
@@ -794,6 +796,10 @@ else:
             self.charge=None
             self.next_check=0
             self.last_num=''
+            self.revision=0
+            self.current_calls=[]
+            self.transport='offline'
+            self.ending=None
             self.demo_seeded=False
             self.thread=None
             main=box()
@@ -829,6 +835,9 @@ else:
             self.detail=label()
             self.active_info=label('','heading')
             main.append(self.active_info)
+            self.repair_button=button('Already ended on phone? Reconnect Bluetooth',self.repair,'flat')
+            self.repair_button.set_visible(False)
+            main.append(self.repair_button)
             self.active_info.set_visible(False)
             self.controls=box(False)
             self.controls.set_homogeneous(True)
@@ -914,6 +923,7 @@ else:
                 GLib.timeout_add(1000,self.demo_tick)
                 return
             self.refresh()
+            self.subscribe_calls()
             GLib.timeout_add(750,self.poll)
             self.poll()
         def navigate(self,key):
@@ -1318,6 +1328,7 @@ else:
                 try:self.tray.stdin.write(status+'\n');self.tray.stdin.flush()
                 except (OSError,ValueError):pass
         def shutdown(self,*_):
+            for sid in getattr(self,"listeners",[]):self.session.signal_unsubscribe(sid)
             self.stoprecord()
             self.play(None)
             if self.tray:
@@ -1439,7 +1450,7 @@ else:
                 self.popup.present()
                 GLib.timeout_add(180,self.pin)
             tone=None
-            if not silent and self.silenced!=p:
+            if not silent and self.silenced!=p and not self.ending:
                 if incoming and self.prefs['ring']=='1':tone='ring'
                 if state=='alerting' and self.prefs['back']=='1':tone='back'
             self.play(tone)
@@ -1755,6 +1766,80 @@ else:
                     row.append(button('Keypad',lambda n=n:self.select(n)))
                     row.append(button('Redial',lambda n=n:self.call_number(n)))
                 self.history.append(row)
+        def subscribe_calls(self):
+            self.listeners=[]
+            try:
+                self.session=Gio.bus_get_sync(Gio.BusType.SESSION,None)
+                for interface,signalname in ((OM,'InterfacesRemoved'),(OM,'InterfacesAdded'),
+                    ('org.freedesktop.DBus.Properties','PropertiesChanged'),
+                    ('org.ofono.VoiceCallManager','CallRemoved')):
+                    self.listeners.append(self.session.signal_subscribe(SERVICE,interface,signalname,
+                        None,None,Gio.DBusSignalFlags.NONE,self.on_call_event))
+            except GLib.Error:
+                self.report('Listening by polling only. Bluetooth event service unavailable.')
+        def on_call_event(self,bus,sender,path,interface,member,params,*unused):
+            data=params.unpack()
+            ended=False
+            if member=='PropertiesChanged':
+                if data[0]!=CALL or 'State' not in data[1]:return
+                target=path
+                ended=data[1]['State']=='disconnected'
+            elif member=='CallRemoved':
+                target=data[0]
+                ended=True
+            else:
+                target,interfaces=data
+                if CALL not in interfaces:return
+                ended=member=='InterfacesRemoved'
+            self.revision+=1
+            if ended and target in dict(self.current_calls):
+                remaining=[entry for entry in self.current_calls if entry[0]!=target]
+                self.show(self.gateway,self.transport,remaining)
+            self.poll()
+        def deliver(self,revision,data,err):
+            self.reading=False
+            if revision!=self.revision:
+                self.poll()
+            elif err:
+                self.failed(err)
+            else:
+                self.show(*data)
+            return False
+        def repair(self):
+            if DEMO or self.working or not self.call:return
+            old=self.call
+            addr=PHONE
+            dialog=Adw.MessageDialog.new(self.win,'Reconnect the phone?',
+                'Use this only after the handset shows the call has ended. All Bluetooth connections to this phone will briefly disconnect. No call will be dialled or hung up.')
+            dialog.add_response('cancel','Cancel')
+            dialog.add_response('go','Reconnect')
+            dialog.set_close_response('cancel')
+            def proceed(_,response):
+                if response!='go' or self.working or self.call!=old or PHONE!=addr:return
+                if self.state not in ('dialing','alerting'):return
+                self.working=True
+                self.repair_button.set_sensitive(False)
+                self.report('Refreshing Bluetooth connection…')
+                def reconnect():
+                    try:
+                        gateway,transport,calls=snapshot()
+                        if calls and (len(calls)!=1 or calls[0][0]!=old or calls[0][1].get('State') not in ('dialing','alerting')):
+                            raise ValueError('Call changed. Reconnect cancelled.')
+                        if calls:
+                            entry=paired().get(addr)
+                            if not entry:raise ValueError('Phone no longer paired.')
+                            if entry[2]:invoke(entry[0],'org.bluez.Device1','Disconnect',system=True)
+                            time.sleep(1)
+                            invoke(entry[0],'org.bluez.Device1','Connect',system=True)
+                        msg='Call status refreshed.'
+                    except Exception as exc:msg='Check Bluetooth settings and reconnect if needed. '+str(exc)
+                    GLib.idle_add(finish,msg)
+                def finish(msg):
+                    self.repair_button.set_sensitive(True)
+                    self.done(msg)
+                threading.Thread(target=reconnect,daemon=True).start()
+            dialog.connect('response',proceed)
+            dialog.present()
         def run(self,method):
             if DEMO:return self.demo_action(method)
             if self.working:return
@@ -1766,12 +1851,18 @@ else:
             def worker():
                 try:
                     result=action(*args)
+                    if method=='Hangup':GLib.idle_add(self.hangup_ack,args[2])
                     if decline:GLib.idle_add(self.journal.reject,args[2])
                     msg=result if isinstance(result,str) else method+' requested'
                 except Exception as e: msg=str(e)
                 GLib.idle_add(self.done,msg)
             threading.Thread(target=worker,daemon=True).start()
+        def hangup_ack(self,target):
+            if target==self.call:
+                self.ending=(target,time.monotonic())
+                self.play(None)
         def done(self,msg):
+            self.revision+=1
             self.working=False
             self.message.set_text(msg)
             self.poll()
@@ -1779,16 +1870,18 @@ else:
             if DEMO:return False
             if not self.reading:
                 self.reading=True
+                revision=self.revision
                 def worker():
                     try: data=snapshot()
                     except Exception as e:
-                        GLib.idle_add(self.failed,str(e))
+                        GLib.idle_add(self.deliver,revision,None,str(e) or "Bluetooth error")
                         return
+                    GLib.idle_add(self.deliver,revision,data,None)
                     if time.monotonic()>self.next_check:
                         try:self.charge=battery()
                         except Exception:self.charge=None
                         self.next_check=time.monotonic()+30
-                    GLib.idle_add(self.show,*data)
+
                 threading.Thread(target=worker,daemon=True).start()
             return True
         def failed(self,msg):
@@ -1802,7 +1895,9 @@ else:
             self.status.set_text('Telephony unavailable')
             self.status.set_tooltip_text(msg)
         def show(self,path,transport,calls):
-            self.reading=False
+            calls=[(p,d) for p,d in calls if d.get('State')!='disconnected']
+            self.current_calls=calls
+            self.transport=transport
             self.last_fail=0
             self.gateway=path
             charge='' if self.charge is None else f'  ·  {self.charge}%'
@@ -1810,7 +1905,9 @@ else:
             self.dial.set_sensitive(bool(path and not calls))
             self.controls.set_visible(bool(calls))
             self.active_info.set_visible(bool(calls))
-            if self.journal.update(calls,self.last_num,not path):self.refresh()
+            changed=False
+            try:changed=self.journal.update(calls,self.last_num,not path)
+            except sqlite3.Error as exc:self.report('History unavailable: '+str(exc))
             p,d=calls[0] if calls else (None,{})
             state=d.get('State','')
             n=d.get('LineIdentification','') or (self.last_num if state in ('dialing','alerting') else '')
@@ -1819,7 +1916,9 @@ else:
                 self.start=None
                 self.call=p
             self.state=state
-            if state=='active':self.start=self.journal.live[p][1]
+            if state=='active' and p in self.journal.live:self.start=self.journal.live[p][1]
+            if not p or p!=self.oldcall or state=='active':self.ending=None
+            self.repair_button.set_visible(not DEMO and state in ('dialing','alerting'))
             who=self.names.get(n,n) or 'Private number'
             if incoming and self.alert!=p:
                 self.alert=p
@@ -1843,6 +1942,16 @@ else:
             self.audio.set_visible(state=='active' and transport=='idle')
             self.active_info.set_text(who+'   ·   '+state.capitalize()+timer)
             self.display_call(p,n,state,who,timer)
+            if self.ending and self.ending[0]==p:
+                self.play(None)
+                hint='Ending…' if time.monotonic()-self.ending[1]<4 else 'Waiting for phone to confirm call ended'
+                self.clock.set_text(hint)
+                self.detail.set_text(hint)
+                self.active_info.set_text(hint)
+            if not p and changed:self.last_num=''
+            if changed:
+                try:self.refresh()
+                except Exception as exc:self.report('Call history display failed: '+str(exc))
             if state=='active' and transport=='idle' and not self.transfer_once and self.prefs['transfer']=='1' and not self.working:
                 self.transfer_once=True
                 self.run('Activate')
