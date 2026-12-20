@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Arch Linux: sudo pacman -S --needed python-gobject gtk4 libadwaita pavucontrol python-pyusb libusb sudo ksshaskpass noto-fonts
-Run with python main.py. Uses the paired HMD only. USB tasks use sudo -A with ksshaskpass.
+"""Arch Linux: sudo pacman -S --needed python-gobject gtk4 libadwaita pavucontrol python-pyusb libusb sudo ksshaskpass noto-fonts libpulse python-pyqt6 python-vobject bluez-obex wmctrl
+Run with python main.py. Bluetooth phone selectable. USB targets the HMD. USB tasks use sudo -A with ksshaskpass.
 Close hides the window. Quit stops monitoring. Local data in ~/.local/share/hmd-dialer.
 """
-__version__ = "0.0.4"
+__version__ = "0.0.5"
 
 import os, time, sqlite3, re, subprocess, threading, sys
 from pathlib import Path
 
 
-PHONE = os.environ.get('HMD_PHONE','').strip().upper()
+PHONE = ''  # Select in Settings
 SERVICE = 'org.pipewire.Telephony'
 ROOT = '/org/pipewire/Telephony'
 AG, TRANS, CALL = [SERVICE+'.'+x for x in ('AudioGateway1','AudioGatewayTransport1','Call1')]
@@ -498,6 +498,245 @@ if __name__=='__main__' and len(sys.argv)==3 and sys.argv[1]=='--usb-worker':
     worker_main(sys.argv[2])
     raise SystemExit(0)
 
+import shutil, tempfile, wave, math, array
+
+def migrate(conn):
+    # Keep the original tables and column counts for v3 compatibility.
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS contacts(number TEXT PRIMARY KEY,name TEXT);
+    CREATE TABLE IF NOT EXISTS calls(number TEXT,kind TEXT,stamp TEXT);
+    CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,value TEXT);
+    CREATE TABLE IF NOT EXISTS portraits(number TEXT PRIMARY KEY,picture BLOB);
+    CREATE TABLE IF NOT EXISTS details(id INTEGER PRIMARY KEY,seconds INTEGER,device TEXT);
+    CREATE TRIGGER IF NOT EXISTS clear_call_details AFTER DELETE ON calls
+        BEGIN DELETE FROM details WHERE id=OLD.rowid; END;
+    CREATE TRIGGER IF NOT EXISTS clear_new_details AFTER INSERT ON calls
+        BEGIN DELETE FROM details WHERE id=NEW.rowid; END;
+    """)
+
+def duration(sec):
+    return '' if sec is None else f'  ·  {sec//60:02}:{sec%60:02}'
+
+class Journal:
+    def __init__(self,conn):
+        self.conn=conn
+        self.live={}
+    def update(self,calls,fallback='',lost=False):
+        changed=False
+        now=time.monotonic()
+        with self.conn as c:
+            for path in set(self.live)-set(dict(calls)):
+                rid,start,kind=self.live.pop(path)
+                if kind=='Incoming' and start is None:
+                    c.execute('UPDATE calls SET kind=? WHERE rowid=?',('Interrupted' if lost else 'Missed',rid))
+                if start is not None:
+                    c.execute('UPDATE details SET seconds=? WHERE id=?',(int(now-start),rid))
+                changed=True
+            for path,d in calls:
+                state=d.get('State','')
+                outgoing=state in ('dialing','alerting')
+                n=d.get('LineIdentification') or (fallback if outgoing else '')
+                if path not in self.live:
+                    kind='Incoming' if state in ('incoming','waiting') else 'Outgoing' if outgoing else 'Call'
+                    rid=c.execute('INSERT INTO calls VALUES(?,?,?)',(n,kind,time.strftime('%d %b %Y   %H:%M'))).lastrowid
+                    c.execute('INSERT INTO details VALUES(?,?,?)',(rid,None,PHONE))
+                    self.live[path]=[rid,None,kind]
+                    changed=True
+                entry=self.live[path]
+                if state=='active' and entry[1] is None:
+                    entry[1]=now
+                if n and c.execute('UPDATE calls SET number=? WHERE rowid=? AND number<>?',(n,entry[0],n)).rowcount:
+                    changed=True
+        return changed
+    def reject(self,path):
+        if path in self.live and self.live[path][1] is None:
+            row=self.live[path]
+            row[2]='Declined'
+            with self.conn:self.conn.execute("UPDATE calls SET kind='Declined' WHERE rowid=?",(row[0],))
+
+def paired():
+    result={}
+    for path,props in invoke('/',OM,'GetManagedObjects',system=True)[0].items():
+        d=props.get('org.bluez.Device1',{})
+        if d.get('Paired') and d.get('Address'):
+            result[d['Address'].upper()]=(path,d.get('Alias','Phone'),d.get('Connected',False))
+    return result
+
+def connect_phone():
+    entry=paired().get(PHONE)
+    if not entry:raise ValueError('Pair the phone in Bluetooth settings first.')
+    if not entry[2]:invoke(entry[0],'org.bluez.Device1','Connect',system=True)
+    return 'Bluetooth connection requested'
+
+def import_book(addr):
+    import vobject
+    bus=Gio.bus_get_sync(Gio.BusType.SESSION,None)
+    def call(path,interface,method,args=None):
+        return bus.call_sync('org.bluez.obex',path,interface,method,args,None,Gio.DBusCallFlags.NONE,30000,None).unpack()
+    root='/org/bluez/obex'
+    client='org.bluez.obex.Client1'
+    pb='org.bluez.obex.PhonebookAccess1'
+    session=call(root,client,'CreateSession',GLib.Variant('(sa{sv})',(addr,{'Target':GLib.Variant('s','pbap')})))[0]
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            target=Path(td)/'phone.vcf'
+            call(session,pb,'Select',GLib.Variant('(ss)',('int','pb')))
+            transfer,props=call(session,pb,'PullAll',GLib.Variant('(sa{sv})',(str(target),{})))
+            deadline=time.monotonic()+90
+            while props.get('Status')!='complete':
+                if props.get('Status')=='error' or time.monotonic()>deadline:
+                    raise RuntimeError('Contact transfer failed or timed out.')
+                time.sleep(.35)
+                props=call(transfer,'org.freedesktop.DBus.Properties','GetAll',GLib.Variant('(s)',('org.bluez.obex.Transfer1',)))[0]
+            people={}
+            for card in vobject.readComponents(target.read_text(errors='replace')):
+                name=str(getattr(getattr(card,'fn',None),'value','') or getattr(getattr(card,'n',None),'value','')).strip()
+                photo=getattr(getattr(card,'photo',None),'value',None)
+                if not isinstance(photo,bytes) or len(photo)>3000000:photo=None
+                for tel in card.contents.get('tel',[]):
+                    try:n=clean(str(tel.value).removeprefix('tel:'))
+                    except ValueError: continue
+                    if name:people[n]=(name,photo)
+            return people
+    finally:
+        try:call(root,client,'RemoveSession',GLib.Variant('(o)',(session,)))
+        except GLib.Error:pass
+
+def pact(*args):
+    return subprocess.check_output(['pactl',*map(str,args)],timeout=4,stderr=subprocess.STDOUT)
+def items(name):
+    return json.loads(pact('-f','json','list',name))
+def streams():
+    return items('sink-inputs'),items('source-outputs')
+def audio_devices():
+    return [[('','Follow system default')]+[(x['name'],x.get('description') or x['name']) for x in items(t)
+             if not x['name'].endswith('.monitor') and (not PHONE or PHONE.replace(':','_') not in x['name'])] for t in ('sinks','sources')]
+def call_streams(stream_pair,addr):
+    result=[]
+    for side,ls in zip(('input','output'),stream_pair):
+        name='bluez_'+side+'.'+addr.replace(':','_')
+        hits=[x for x in ls if x.get('properties',{}).get('node.name','').split('.')[:2]==name.split('.')]
+        result.append(hits[0] if len(hits)==1 else None)
+    return result
+def meeting(pair):
+    for x in pair[1]:
+        if x.get('corked') or x.get('mute'):continue
+        props=x.get('properties',{})
+        if 'bluez_' in props.get('node.name','') or props.get('application.name')=='HMD capture':continue
+        title=' '.join(str(props.get(k,'')) for k in ('application.name','application.process.binary','media.name','application.id'))
+        if re.search(r'zoom|teams|discord|slack|google meet|meet.google|webex',title,re.I):return True
+    return False
+
+def route(pair,prefs):
+    rx,tx=call_streams(pair,PHONE)
+    if rx:
+        if prefs.get('speaker'):
+            dest=prefs['speaker']
+            if dest=='@DEFAULT_SINK@':dest=pact('get-default-sink').decode().strip()
+            if PHONE.replace(':','_') not in dest:pact('move-sink-input',rx['index'],dest)
+        if 'volume' in prefs:pact('set-sink-input-volume',rx['index'],str(prefs['volume'])+'%')
+    if tx and prefs.get('mic'):
+        dest=prefs['mic']
+        if dest=='@DEFAULT_SOURCE@':dest=pact('get-default-source').decode().strip()
+        if PHONE.replace(':','_') not in dest and not dest.endswith('.monitor'):pact('move-source-output',tx['index'],dest)
+    return bool(rx),bool(tx)
+
+def tone_file(kind):
+    path=folder/(kind+'.wav')
+    freqs=(660,880) if kind=='ring' else (425,450)
+    rate=16000
+    samples=array.array('h')
+    for i in range(rate*4):
+        t=i/rate
+        on=t<1.1 if kind!='ring' else t<.36 or .50<t<.86
+        samples.append(int(2200*sum(math.sin(math.tau*f*t) for f in freqs)) if on else 0)
+    if sys.byteorder!='little':samples.byteswap()
+    with wave.open(str(path),'wb') as w:
+        w.setparams((1,2,rate,0,'NONE',''));w.writeframes(samples.tobytes())
+    return path
+
+class Recording:
+    # Monitor only the identified call playback. Never record the default system mix.
+    def __init__(self):
+        self.stop=threading.Event()
+        self.processes=[]
+        self.bound=None
+    def capture(self):
+        import selectors
+        rx,tx=call_streams(streams(),PHONE)
+        if not rx or not tx or tx.get('mute') or tx.get('source') is None:
+            raise RuntimeError('Recording requires two identified, unmuted phone streams.')
+        self.bound=(rx['index'],tx['index'],tx['source'])
+        if self.stop.is_set():return 'Recording cancelled'
+        target=folder/time.strftime('call-%Y%m%d-%H%M%S.wav')
+        args=['parec','--raw','--format=s16le','--rate=16000','--channels=1','--latency-msec=60','--client-name=HMD capture']
+        chunks=[bytearray(),bytearray()]
+        with selectors.DefaultSelector() as sel:
+            try:
+                for i,opt in enumerate(['--monitor-stream='+str(rx['index']),'--device='+str(tx['source'])]):
+                    p=subprocess.Popen(args+[opt],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+                    self.processes.append(p)
+                    sel.register(p.stdout,selectors.EVENT_READ,i)
+                with os.fdopen(os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as f,wave.open(f,'wb') as w:
+                    w.setparams((2,2,16000,0,'NONE',''))
+                    last=time.monotonic()
+                    while not self.stop.is_set():
+                        for key,_ in sel.select(.2):
+                            data=os.read(key.fd,8192)
+                            if not data:raise RuntimeError('Audio capture ended. Check parec support.')
+                            chunks[key.data].extend(data)
+                        size=min(map(len,chunks))//2*2
+                        if size:
+                            stereo=bytearray(size*2)
+                            for i,buf in enumerate(chunks):
+                                stereo[2*i::4]=buf[:size:2]
+                                stereo[2*i+1::4]=buf[1:size:2]
+                                del buf[:size]
+                            w.writeframesraw(stereo)
+                            last=time.monotonic()
+                        if time.monotonic()-last>4:raise RuntimeError('Missing call audio. Recording stopped.')
+                return 'Saved '+str(target)
+            finally:
+                for p in self.processes:
+                    if p.poll() is None:p.terminate()
+                    try:p.wait(1)
+                    except subprocess.TimeoutExpired:p.kill();p.wait()
+                    p.stdout.close()
+
+def tray_main():
+    from PyQt6 import QtWidgets as Q,QtGui as G,QtCore as C
+    a=Q.QApplication([sys.argv[0]])
+    a.setQuitOnLastWindowClosed(False)
+    if not Q.QSystemTrayIcon.isSystemTrayAvailable():return
+    tray=Q.QSystemTrayIcon()
+    menu=Q.QMenu()
+    def emit(value): print(value,flush=True)
+    for key,title in [('open','Show dialer'),('connect','Connect phone'),('mini','Call window'),('answer','Answer'),('mute','Toggle mute'),('end','End / decline'),('quit','Quit')]:
+        menu.addAction(title).triggered.connect(lambda checked=False,k=key:emit(k))
+    tray.setContextMenu(menu)
+    tray.activated.connect(lambda reason:emit('open') if reason==Q.QSystemTrayIcon.ActivationReason.Trigger else None)
+    def change(status):
+        pix=G.QPixmap(48,48);pix.fill(C.Qt.GlobalColor.transparent)
+        painter=G.QPainter(pix);painter.setRenderHint(G.QPainter.RenderHint.Antialiasing)
+        painter.setPen(C.Qt.PenStyle.NoPen);painter.setBrush(G.QColor({'offline':'#778392','ready':'#0b9869','call':'#d73850'}[status]))
+        painter.drawEllipse(2,2,44,44);painter.setPen(G.QColor('white'))
+        painter.setFont(G.QFont('Sans',19));painter.drawText(pix.rect(),C.Qt.AlignmentFlag.AlignCenter,'☎');painter.end()
+        tray.setIcon(G.QIcon(pix));tray.setToolTip('HMD Dialer · '+status)
+    change('offline');tray.show()
+    class Bridge(C.QObject):
+        state=C.pyqtSignal(str)
+    bridge=Bridge()
+    bridge.state.connect(lambda x:a.quit() if x=='exit' else change(x))
+    def listen():
+        for l in sys.stdin:bridge.state.emit(l.strip())
+        bridge.state.emit('exit')
+    threading.Thread(target=listen,daemon=True).start()
+    a.exec()
+
+if __name__=='__main__' and sys.argv[1:]==['--tray']:
+    if os.geteuid():tray_main()
+    raise SystemExit()
+
 import gi
 from gi.repository import Gio, GLib
 
@@ -506,12 +745,26 @@ else:
     if os.geteuid()==0: raise SystemExit('Run as your desktop user, without sudo.')
     gi.require_version('Gtk','4.0')
     gi.require_version('Adw','1')
-    from gi.repository import Gtk,Adw
+    from gi.repository import Gtk,Adw,Gdk
+    def pad(w,n):
+        for side in ("start","end","top","bottom"):getattr(w,"set_margin_"+side)(n)
     GLib.set_application_name('HMD Dialer')
     folder=Path.home()/'.local/share/hmd-dialer'
     folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+    os.umask(0o077)
+    old_database=(folder/'calls.db').is_file()
     db=sqlite3.connect(folder/'calls.db')
-    db.executescript('CREATE TABLE IF NOT EXISTS contacts(number TEXT PRIMARY KEY,name TEXT); CREATE TABLE IF NOT EXISTS calls(number TEXT, kind TEXT, stamp TEXT);')
+    before=folder/'before-v4.sqlite'
+    if old_database and not before.exists():
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            snapshot_file=Path(tmp)/'backup.db'
+            target=sqlite3.connect(snapshot_file)
+            try:db.backup(target)
+            finally:target.close()
+            snapshot_file.replace(before)
+    migrate(db)
+    saved=db.execute("SELECT value FROM preferences WHERE key='phone'").fetchone()
+    if saved and re.fullmatch(r'(?:[0-9A-F]{2}:){5}[0-9A-F]{2}',saved[0]):PHONE=saved[0]
     app=Adw.Application(application_id='local.hmd.Dialer')
     def button(text,fn,style=None):
         b=Gtk.Button(label=text)
@@ -526,19 +779,26 @@ else:
         return l
     class Dialer:
         def __init__(self):
-            self.win=Adw.ApplicationWindow(application=app,title='HMD Dialer',default_width=660,default_height=790)
+            self.win=Adw.ApplicationWindow(application=app,title='HMD Dialer Plus',default_width=750,default_height=800)
             self.win.set_hide_on_close(True)
+            self.win.set_icon_name('call-start-symbolic')
+            self.win.add_css_class('hmd')
             self.gateway=self.call=self.start=self.alert=None
-            self.seen=set()
+            self.names={}
             self.reading=self.working=False
             self.charge=None
             self.next_check=0
             self.last_num=''
             main=box()
             self.win.set_content(main)
+            css=Gtk.CssProvider()
+            css.load_from_data(b'.hmd .keypad button {border-radius: 18px; font-weight: 600;} .hmd .keypad .suggested-action {background: #087a58; color: white;} .hmd .keypad entry {border-radius: 16px; padding: 10px;} .hmd .keypad {margin: 10px 40px;}')
+            Gtk.StyleContext.add_provider_for_display(self.win.get_display(),css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             bar=Adw.HeaderBar()
             main.append(bar)
             bar.pack_start(button('Sound',self.sound))
+            bar.pack_start(button('Call window',lambda:self.popup.present() if self.call else self.report('No active call')))
+            bar.pack_end(button('Connect',self.connect_device))
             self.quit=button('Quit',app.quit)
             bar.pack_end(self.quit)
             self.status=label('Connecting…','dim-label')
@@ -556,22 +816,24 @@ else:
             self.end=button('End',lambda:self.run('Hangup'),'destructive-action')
             self.mute=button('Mute / live',lambda:self.run('Mute'))
             self.audio=button('Transfer',lambda:self.run('Activate'))
-            for b in (self.answer,self.end,self.mute,self.audio): self.controls.append(b)
+            self.rec=button('Record',self.record)
+            for b in (self.answer,self.end,self.mute,self.audio,self.rec): self.controls.append(b)
             self.controls.set_visible(False)
             self.message=label('Close to keep listening for calls. Quit to stop.','caption')
             main.append(self.message)
-            self.stack=Gtk.Stack(vexpand=True)
+            self.stack=Gtk.Stack(vexpand=True,transition_type=Gtk.StackTransitionType.CROSSFADE)
             switch=Gtk.StackSwitcher(stack=self.stack,halign=Gtk.Align.CENTER)
             main.append(switch)
             main.append(self.stack)
             self.pages=[]
-            for key,title in [('dial','Keypad'),('contacts','Contacts'),('recent','Recents'),('sms','Messages'),('net','Network')]:
+            for key,title in [('dial','Keypad'),('contacts','Contacts'),('recent','Recents'),('sms','Messages'),('net','Network'),('settings','Settings')]:
                 page=box()
                 for side in ['top','bottom','start','end']: getattr(page,'set_margin_'+side)(16)
                 scroll=Gtk.ScrolledWindow(child=page,hscrollbar_policy=Gtk.PolicyType.NEVER)
                 self.stack.add_titled(scroll,key,title)
                 self.pages.append(page)
-            dial,contacts,recent,sms,net=self.pages
+            dial,contacts,recent,sms,net,panel=self.pages
+            dial.add_css_class('keypad')
             self.tools(sms,net)
             row=box(False)
             self.number=Gtk.Entry(placeholder_text='Phone number',hexpand=True,xalign=.5)
@@ -589,6 +851,7 @@ else:
                 dial.append(row)
             self.dial=button('Call',lambda:self.run('Dial'),'suggested-action')
             self.dial.set_size_request(-1,48)
+            self.number.connect('activate',lambda *_:self.run('Dial') if self.dial.get_sensitive() else None)
             self.dial.set_sensitive(False)
             dial.append(self.dial)
             self.name=Gtk.Entry(placeholder_text='Contact name')
@@ -596,14 +859,357 @@ else:
             contacts.append(self.name)
             contacts.append(self.contactnum)
             contacts.append(button('Save contact',self.save))
+            self.bookbtn=button('Import phone contacts and photos via Bluetooth',self.book)
+            contacts.append(self.bookbtn)
+            contacts.append(label('PBAP required. Adds missing contacts locally and preserves existing names.','caption'))
+            self.find=Gtk.SearchEntry()
+            self.find.set_property('placeholder-text','Search contacts or numbers')
+            self.find.connect('search-changed',self.people_view)
+            contacts.append(self.find)
             self.people=box()
             contacts.append(self.people)
-            recent.append(button('Clear local history',lambda:self.edit('DELETE FROM calls',())))
+            recent.append(button('Clear local history',self.clear_calls))
             self.history=box()
             recent.append(self.history)
+            self.setup(panel)
+            if not PHONE:self.stack.set_visible_child_name("settings")
             self.refresh()
             GLib.timeout_add(750,self.poll)
             self.poll()
+        def setup(self,panel):
+            self.prefs=dict(db.execute('SELECT key,value FROM preferences'))
+            self.journal=Journal(db)
+            self.state=''
+            self.tone=self.player=self.recorder=self.tray=self.silenced=None
+            self.audiobusy=self.voip=self.quiet=self.syncing=False
+            self.toolsopen=False
+            self.traystate=''
+            self.epoch=0
+            self.pulse=0
+            self.applied=None
+            self.oldcall=None
+            self.last_fail=0
+            self.make_popup()
+            panel.append(label('Bluetooth phone','title-3'))
+            self.phones=Gtk.ComboBoxText()
+            panel.append(self.phones)
+            row=box(False)
+            row.set_homogeneous(True)
+            row.append(button('Find paired devices',self.devices))
+            row.append(button('Use selected',self.choose))
+            row.append(button('Connect',self.connect_device))
+            panel.append(row)
+            panel.append(label('Only Bluetooth follows this selection. USB tools always target your HMD. Contacts and recents stay local and shared.','caption'))
+            panel.append(Gtk.Separator())
+            panel.append(label('Call audio','title-3'))
+            self.outputs=Gtk.ComboBoxText()
+            self.inputs=Gtk.ComboBoxText()
+            for name,widget,key in [('Speaker',self.outputs,'speaker'),('Microphone',self.inputs,'mic')]:
+                panel.append(label(name,'caption'))
+                panel.append(widget)
+                widget.connect('changed',self.output_change,key)
+            panel.append(button('Refresh audio devices',self.sounds))
+            self.level=Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL,0,100,1)
+            self.level.set_value(int(self.prefs.get('volume','100')))
+            self.level.set_draw_value(True)
+            self.mini_level.set_adjustment(self.level.get_adjustment())
+            self.level.connect('value-changed',lambda w:self.pref('volume',str(round(w.get_value()))))
+            panel.append(label('Call playback volume (%)','caption'))
+            panel.append(self.level)
+            panel.append(label('Routing applies to identified call streams only. Use Sound for manual routing.','caption'))
+            for key,title,default in [('auto','Apply audio choices during calls','1'),('transfer','Request laptop audio on answer','0'),('ring','Play an incoming ringtone','1'),('back','Play outgoing ringback','0'),('overlay','Show compact call window','1'),('quiet','Silence laptop alerts during detected meetings','1')]:
+                toggle=Gtk.CheckButton(label=title)
+                toggle.set_active(self.prefs.get(key,default)=='1')
+                toggle.connect('toggled',lambda w,k=key:self.pref(k,'1' if w.get_active() else '0'))
+                panel.append(toggle)
+                self.prefs.setdefault(key,default)
+            panel.append(label('Meeting detection checks named microphone streams. It never rejects calls.','caption'))
+            row=box(False)
+            row.append(button('Open local data',lambda:subprocess.Popen(['xdg-open',str(folder)])))
+            row.append(button('Test ringtone',self.testtone))
+            panel.append(row)
+            self.traylabel=label('Tray · Starting…','caption')
+            panel.append(self.traylabel)
+            self.starttray()
+            self.devices()
+            self.sounds()
+            GLib.timeout_add(1600,self.watch_audio)
+            app.connect('shutdown',self.shutdown)
+        def pref(self,key,value):
+            self.prefs[key]=value
+            with db:db.execute('INSERT OR REPLACE INTO preferences VALUES (?,?)',(key,value))
+            self.applied=None
+        def background(self,fn,callback=None):
+            def work():
+                try:r=fn()
+                except Exception as e:GLib.idle_add(self.report,str(e)[:260])
+                else:GLib.idle_add(callback or self.report,r)
+            threading.Thread(target=work,daemon=True).start()
+        def report(self,msg):
+            self.message.set_text(str(msg))
+        def devices(self):
+            def fill(result):
+                self.phones.remove_all()
+                if PHONE:self.phones.append(PHONE,(result.get(PHONE) or ('','Current phone'))[1]+'   '+PHONE)
+                for addr,(_,name,connected) in result.items():
+                    if addr!=PHONE:self.phones.append(addr,name+'   '+addr)
+                if PHONE:self.phones.set_active_id(PHONE)
+                elif result:self.phones.set_active(0)
+            self.background(paired,fill)
+        def choose(self):
+            global PHONE
+            addr=self.phones.get_active_id()
+            if not addr or self.call or self.working or self.reading:
+                return self.report('Wait until the call or current check finishes.')
+            if addr!=PHONE:
+                PHONE=addr
+                self.pref('phone',PHONE)
+                self.gateway=self.charge=None
+                self.next_check=0
+                self.last_num=''
+                self.dial.set_sensitive(False)
+                self.poll()
+            self.report('Selected '+PHONE)
+        def connect_device(self):
+            if not PHONE:
+                self.stack.set_visible_child_name('settings')
+                return self.report('Choose your paired phone in Settings.')
+            self.background(connect_phone)
+        def sounds(self):
+            def fill(options):
+                self.syncing=True
+                for widget,choices,key in zip((self.outputs,self.inputs),options,('speaker','mic')):
+                    widget.remove_all()
+                    for id_,name in choices:widget.append(id_ or 'default',name[:55])
+                    selected=self.prefs.get(key,'') or 'default'
+                    if selected.startswith('@DEFAULT_'):selected='default'
+                    if not widget.set_active_id(selected):
+                        widget.append(selected,'Unavailable · '+selected[:32])
+                        widget.set_active_id(selected)
+                self.syncing=False
+            self.background(audio_devices,fill)
+        def output_change(self,w,key):
+            if not self.syncing:
+                self.stoprecord()
+                self.pref(key,('@DEFAULT_SOURCE@' if key=='mic' else '@DEFAULT_SINK@') if w.get_active_id()=='default' else w.get_active_id() or '')
+        def watch_audio(self):
+            if self.audiobusy:return True
+            self.audiobusy=True
+            prefs=self.prefs.copy()
+            active=self.call if self.state=='active' else None
+            def work():
+                busy=False
+                error=None
+                applied=None
+                try:
+                    pair=streams()
+                    busy=meeting(pair)
+                    if active and self.call==active and self.state=='active':
+                        rx,tx=call_streams(pair,PHONE)
+                        signature=(active,tuple(x and x['index'] for x in (rx,tx)),tuple(sorted(prefs.items())))
+                        recording=self.recorder
+                        if recording and (not rx or not tx or tx.get('mute') or
+                                (recording.bound and recording.bound!=(rx['index'],tx['index'],tx.get('source')))):
+                            recording.stop.set()
+                        if signature!=self.applied and (prefs['auto']=='1' or 'volume' in prefs):
+                            route(pair,prefs if prefs['auto']=='1' else {'volume':prefs['volume']})
+                            applied=signature
+                            if not rx or not tx:error='Call stream missing. Use Sound to check manual routing.'
+                except Exception as e:
+                    if active:error='Audio check failed. Use Sound. '+str(e)[:90]
+                    if self.recorder:self.recorder.stop.set()
+                GLib.idle_add(finish,busy,error,applied)
+            def finish(busy,error,applied):
+                self.voip=busy
+                self.audiobusy=False
+                if applied:self.applied=applied
+                if error:self.report(error)
+            threading.Thread(target=work,daemon=True).start()
+            return True
+        def testtone(self):
+            if not self.call:
+                self.play('ring')
+                GLib.timeout_add(1400,self.testend)
+        def testend(self):
+            if not self.call:self.play(None)
+            return False
+        def play(self,kind):
+            if self.tone==kind:return
+            if self.pulse:
+                if GLib.MainContext.default().find_source_by_id(self.pulse):GLib.source_remove(self.pulse)
+                self.pulse=0
+            if self.player and self.player.poll() is None:self.player.terminate()
+            self.player=None
+            self.tone=kind
+            if kind:
+                try:
+                    path=tone_file(kind)
+                    def again():
+                        if self.tone!=kind:return False
+                        try:self.player=subprocess.Popen(['paplay',str(path)])
+                        except OSError:
+                            self.report('Install libpulse for ringtone playback.')
+                            return False
+                        return True
+                    if again():
+                        self.pulse=GLib.timeout_add(4100,again)
+                except OSError as e:self.report(e)
+            elif self.pulse:
+                if GLib.MainContext.default().find_source_by_id(self.pulse):GLib.source_remove(self.pulse)
+                self.pulse=0
+        def silence(self):
+            self.silenced=self.call
+            self.play(None)
+            self.report('Laptop ringtone silenced')
+        def starttray(self):
+            try:
+                self.tray=subprocess.Popen([sys.executable,str(SCRIPT),'--tray'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+            except OSError:
+                self.traylabel.set_text('Tray unavailable')
+                return
+            def read():
+                for line in self.tray.stdout:GLib.idle_add(self.tray_action,line.strip())
+                GLib.idle_add(self.traylabel.set_text,'Tray unavailable · Check PyQt6 and your desktop tray host.')
+            threading.Thread(target=read,daemon=True).start()
+            self.traylabel.set_text('Tray · Grey offline, green ready, red in call')
+        def tray_action(self,cmd):
+            if cmd=='open':self.win.present()
+            if cmd=='mini' and self.call:self.popup.present()
+            if cmd=='connect':self.connect_device()
+            if cmd=='answer' and self.state=='incoming':self.run('Answer')
+            if cmd=='end' and self.call:self.run('Hangup')
+            if cmd=='mute' and self.state=='active':self.run('Mute')
+            if cmd=='quit' and not self.busy:app.quit()
+        def tray_status(self,status):
+            if self.tray and self.traystate!=status:
+                self.traystate=status
+                try:self.tray.stdin.write(status+'\n');self.tray.stdin.flush()
+                except (OSError,ValueError):pass
+        def shutdown(self,*_):
+            self.stoprecord()
+            self.play(None)
+            if self.tray:
+                try:self.tray.stdin.close()
+                except OSError:pass
+            self.journal.update([],lost=True)
+            db.close()
+        def stoprecord(self):
+            if self.recorder:self.recorder.stop.set()
+        def record(self):
+            if self.recorder:return self.stoprecord()
+            if self.state!='active':return
+            call=self.call
+            dialog=Adw.MessageDialog.new(self.win,'Record this call?','Confirm everyone agrees. Saves call playback and the selected microphone as two channels in a local WAV. Other nearby sounds may be captured. Muting stops recording.')
+            dialog.add_response('cancel','Cancel')
+            dialog.add_response('go','Start recording')
+            dialog.set_close_response('cancel')
+            def accept(_,choice):
+                if choice!='go' or call!=self.call or self.state!='active' or self.recorder:return
+                recorder=self.recorder=Recording()
+                self.rec.set_label('Stop recording')
+                self.rec.add_css_class('destructive-action')
+                def work():
+                    try:msg=recorder.capture()
+                    except Exception as exc:msg=str(exc)
+                    GLib.idle_add(finished,msg)
+                def finished(msg):
+                    self.recorder=None
+                    self.rec.set_label('Record')
+                    self.rec.remove_css_class('destructive-action')
+                    self.report(msg)
+                threading.Thread(target=work,daemon=False).start()
+            dialog.connect('response',accept)
+            dialog.present()
+        def make_popup(self):
+            w=self.popup=Gtk.Window(application=app,title='HMD • Call',default_width=365,resizable=False)
+            w.set_hide_on_close(True)
+            panel=box()
+            pad(panel,15)
+            w.set_child(panel)
+            self.face=Adw.Avatar(size=62,show_initials=True)
+            panel.append(self.face)
+            self.who=label('','title-2')
+            self.clock=label()
+            panel.append(self.who)
+            panel.append(self.clock)
+            self.mini_level=Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL,0,100,1)
+            self.mini_level.set_tooltip_text('Call volume · adjust identified playback stream')
+            self.mini_level.set_draw_value(True)
+            panel.append(self.mini_level)
+            self.minirow=row=box(False)
+            self.pickup=button('Answer',lambda:self.run('Answer'),'suggested-action')
+            self.hush=button('Silence',self.silence)
+            self.minimute=button('Mute / live',lambda:self.run('Mute'))
+            self.drop=button('End',lambda:self.run('Hangup'),'destructive-action')
+            for b in (self.pickup,self.hush,self.minimute,self.drop):row.append(b)
+            row.set_homogeneous(True)
+            panel.append(row)
+            foot=box(False)
+            foot.set_homogeneous(True)
+            foot.append(button('Audio devices',self.audio_panel))
+            foot.append(button('Open dialer',self.win.present))
+            panel.append(foot)
+        def audio_panel(self):
+            self.stack.set_visible_child_name('settings')
+            self.win.present()
+        def pin(self):
+            if self.popup.get_visible() and shutil.which('wmctrl') and os.getenv('XDG_SESSION_TYPE')!='wayland':
+                try:
+                    xid=self.popup.get_surface().get_xid()
+                    subprocess.Popen(['wmctrl','-i','-r',str(xid),'-b','add,above'])
+                except (AttributeError,OSError):pass
+            return False
+        def avatar(self,avatar,n):
+            avatar.set_text(self.names.get(n,n) or '?')
+            avatar.set_custom_image(None)
+            row=db.execute('SELECT picture FROM portraits WHERE number=?',(n,)).fetchone()
+            if row:
+                try:avatar.set_custom_image(Gdk.Texture.new_from_bytes(GLib.Bytes.new(row[0])))
+                except (GLib.Error,ValueError,AttributeError):pass
+        def display_call(self,p,n,state,who,timer):
+            incoming=state=='incoming'
+            silent=self.voip and self.prefs['quiet']=='1'
+            new=p!=self.oldcall
+            if new or state!='active':self.stoprecord()
+            self.rec.set_visible(state=='active' or self.recorder is not None)
+            self.mini_level.set_visible(state=='active')
+            self.tray_status('call' if p else ('ready' if self.gateway else 'offline'))
+            if new:
+                self.epoch+=1
+                self.applied=None
+                self.silenced=None
+                self.transfer_once=False
+            if not p:
+                self.play(None)
+                if self.oldcall:
+                    self.clock.set_text('Call ended')
+                    self.clock.add_css_class('error')
+                    self.minirow.set_visible(False)
+                    epoch=self.epoch
+                    def hide():
+                        if self.epoch==epoch:self.popup.set_visible(False)
+                        return False
+                    GLib.timeout_add(1800,hide)
+                self.oldcall=None
+                return
+            if new or self.who.get_text()!=who:self.avatar(self.face,n)
+            self.oldcall=p
+            self.who.set_text(who)
+            self.clock.remove_css_class('error')
+            self.clock.set_text(state.capitalize()+timer+('  ·  REC' if self.recorder else ''))
+            self.minirow.set_visible(True)
+            self.pickup.set_visible(incoming)
+            self.hush.set_visible(incoming)
+            self.minimute.set_visible(state=='active')
+            self.drop.set_label('Decline' if incoming else 'End')
+            if new and self.prefs['overlay']=='1' and not silent:
+                self.popup.present()
+                GLib.timeout_add(180,self.pin)
+            tone=None
+            if not silent and self.silenced!=p:
+                if incoming and self.prefs['ring']=='1':tone='ring'
+                if state=='alerting' and self.prefs['back']=='1':tone='back'
+            self.play(tone)
         def tools(self,sms,net):
             self.rows=[]
             self.busy=False
@@ -758,27 +1364,147 @@ else:
         def select(self,n):
             self.number.set_text(n)
             self.stack.set_visible_child_name('dial')
-        def refresh(self):
-            for page in (self.history,self.people):
-                while page.get_first_child(): page.remove(page.get_first_child())
-            self.names=dict(db.execute('SELECT number,name FROM contacts ORDER BY name COLLATE NOCASE'))
+        def book(self):
+            if not PHONE:return self.report('Select a phone in Settings first.')
+            self.bookbtn.set_sensitive(False)
+            self.report('Allow phonebook access on the phone if prompted.')
+            addr=PHONE
+            def work():
+                try:result=import_book(addr)
+                except Exception as exc:result='PBAP unavailable. '+str(exc)[:150]
+                GLib.idle_add(done,result)
+            def done(result):
+                self.bookbtn.set_sensitive(True)
+                if isinstance(result,str):return self.report(result)
+                if addr!=PHONE:return self.report('Phone changed. Import discarded.')
+                added=0
+                with db:
+                    for n,(name,picture) in result.items():
+                        added+=db.execute('INSERT OR IGNORE INTO contacts VALUES(?,?)',(n,name)).rowcount
+                        if picture:db.execute('INSERT OR IGNORE INTO portraits VALUES(?,?)',(n,picture))
+                self.refresh()
+                self.report(f'Imported {added} new numbers. Existing names kept.')
+            threading.Thread(target=work,daemon=True).start()
+        def portrait(self,n,avatar):
+            dialog=Gtk.FileChooserNative.new('Select a local contact photo',self.win,Gtk.FileChooserAction.OPEN,'Choose','Cancel')
+            def load(d,choice):
+                if choice==Gtk.ResponseType.ACCEPT:
+                    try:
+                        f=Path(d.get_file().get_path())
+                        if f.stat().st_size>3000000:raise ValueError('Choose a photo under 3 MB.')
+                        data=f.read_bytes()
+                        Gdk.Texture.new_from_bytes(GLib.Bytes.new(data))
+                        self.edit('INSERT OR REPLACE INTO portraits VALUES (?,?)',(n,data))
+                        self.avatar(avatar,n)
+                    except Exception as exc:self.report(exc)
+                d.destroy()
+            dialog.connect('response',load)
+            dialog.show()
+        def context_menu(self,b,n):
+            if not n:return
+            popup=Gtk.Popover()
+            opts=box()
+            for title,fn in [('Open profile',self.profile),('Redial',self.call_number),('Edit in keypad',self.select)]:
+                def run(fn=fn):
+                    popup.popdown()
+                    fn(n)
+                opts.append(button(title,run))
+            popup.set_child(opts)
+            popup.set_parent(b)
+            gesture=Gtk.GestureClick(button=3)
+            gesture.connect('pressed',lambda *_:popup.popup())
+            b.add_controller(gesture)
+            b.connect('unrealize',lambda *_:popup.unparent() if popup.get_parent() else None)
+        def call_number(self,n):
+            self.select(n)
+            if self.gateway and not self.call:self.run('Dial')
+            else:self.report('Connect your phone and finish any current call first.')
+        def profile(self,n):
+            w=Gtk.Window(application=app,title='Contact',transient_for=self.win,default_width=390,default_height=520)
+            content=box()
+            pad(content,16)
+            w.set_child(Gtk.ScrolledWindow(child=content,hscrollbar_policy=Gtk.PolicyType.NEVER))
+            avatar=Adw.Avatar(size=85,show_initials=True)
+            self.avatar(avatar,n)
+            content.append(avatar)
+            content.append(label(self.names.get(n,n) or 'Private','title-2'))
+            content.append(label(n))
+            if n:
+                def edit():
+                    self.name.set_text(self.names.get(n,''))
+                    self.contactnum.set_text(n)
+                    self.stack.set_visible_child_name('contacts')
+                    self.name.grab_focus()
+                    w.close()
+                def dial():
+                    w.close()
+                    self.call_number(n)
+                content.append(button('Call',dial,'suggested-action'))
+                content.append(button('Edit or save contact',edit))
+                if n in self.names:content.append(button('Choose photo',lambda:self.portrait(n,avatar)))
+            content.append(label('Local calls','heading'))
+            for num,kind,date,seconds in self.logs(n):
+                content.append(label(kind+duration(seconds)+'   ·   '+date))
+            w.present()
+        def logs(self,n=None):
+            sql='SELECT number,kind,stamp,seconds FROM calls LEFT JOIN details ON calls.rowid=details.id '
+            return db.execute(sql+('WHERE number=? ' if n is not None else '')+'ORDER BY calls.rowid DESC',() if n is None else (n,))
+        def people_view(self,*_):
+            while self.people.get_first_child():self.people.remove(self.people.get_first_child())
+            q=self.find.get_text().strip().casefold()
             for n,name in self.names.items():
+                if q not in (name+' '+n).casefold():continue
                 row=box(False)
-                b=button(name[:22]+'  '+n,lambda n=n:self.select(n))
+                avatar=Adw.Avatar(size=38,show_initials=True)
+                self.avatar(avatar,n)
+                row.append(avatar)
+                b=button(name[:24]+'  '+n,lambda n=n:self.profile(n))
                 b.set_hexpand(True)
                 row.append(b)
-                row.append(button('Remove',lambda n=n:self.edit('DELETE FROM contacts WHERE number=?',(n,))))
+                row.append(button('Call',lambda n=n:self.call_number(n)))
+                row.append(button('Remove',lambda n=n:self.remove_contact(n)))
                 self.people.append(row)
-            for n,kind,date in db.execute('SELECT * FROM calls ORDER BY rowid DESC LIMIT 50'):
-                self.history.append(button((self.names.get(n,n) or 'Private')+'  ·  '+kind+'\n'+date,lambda n=n:self.select(n)))
+        def remove_contact(self,n):
+            with db:
+                db.execute('DELETE FROM contacts WHERE number=?',(n,))
+                db.execute('DELETE FROM portraits WHERE number=?',(n,))
+            self.refresh()
+        def clear_calls(self):
+            if self.call:return self.report('Finish the call before clearing history.')
+            dialog=Adw.MessageDialog.new(self.win,'Clear local history?','This also clears the shared v3 call history. Contacts and SMS are unaffected.')
+            dialog.add_response('keep','Keep')
+            dialog.add_response('clear','Clear history')
+            dialog.set_close_response('keep')
+            dialog.set_response_appearance('clear',Adw.ResponseAppearance.DESTRUCTIVE)
+            dialog.connect('response',lambda d,r:self.edit('DELETE FROM calls',()) if r=='clear' and not self.call else None)
+            dialog.present()
+        def refresh(self):
+            self.names=dict(db.execute('SELECT number,name FROM contacts ORDER BY name COLLATE NOCASE'))
+            self.people_view()
+            while self.history.get_first_child():self.history.remove(self.history.get_first_child())
+            for i,(n,kind,date,seconds) in enumerate(self.logs()):
+                if i>=100:break
+                row=box(False)
+                b=button((self.names.get(n,n) or 'Private')+'  ·  '+kind+duration(seconds)+'\n'+date,lambda n=n:self.profile(n))
+                b.set_hexpand(True)
+                self.context_menu(b,n)
+                if kind=='Missed':b.add_css_class('error')
+                row.append(b)
+                if n:
+                    row.append(button('Keypad',lambda n=n:self.select(n)))
+                    row.append(button('Redial',lambda n=n:self.call_number(n)))
+                self.history.append(row)
         def run(self,method):
             if self.working:return
+            if method in ('Mute','Hangup'):self.stoprecord()
+            decline=method=='Hangup' and self.state=='incoming'
             self.working=True
             args=(method,self.gateway,self.call,self.number.get_text())
             if method=='Dial':self.last_num=args[-1]
             def worker():
                 try:
                     result=action(*args)
+                    if decline:GLib.idle_add(self.journal.reject,args[2])
                     msg=result if isinstance(result,str) else method+' requested'
                 except Exception as e: msg=str(e)
                 GLib.idle_add(self.done,msg)
@@ -804,18 +1530,23 @@ else:
             return True
         def failed(self,msg):
             self.reading=False
+            self.stoprecord()
+            self.last_fail+=1
+            if self.last_fail>=3:
+                self.show(None,'offline',[])
             self.dial.set_sensitive(False)
             self.controls.set_visible(False)
             self.status.set_text('Telephony unavailable')
             self.status.set_tooltip_text(msg)
         def show(self,path,transport,calls):
             self.reading=False
+            self.last_fail=0
             self.gateway=path
             charge='' if self.charge is None else f'  ·  {self.charge}%'
-            self.status.set_text(('HMD Touch 4G'+charge+'  ·  Audio '+transport) if path else 'Set HMD_PHONE locally and connect through Bluetooth')
+            self.status.set_text(('Bluetooth connected'+charge+'  ·  Audio '+transport) if path else 'Connect HMD Touch 4G in Bluetooth settings')
             self.dial.set_sensitive(bool(path and not calls))
             self.controls.set_visible(bool(calls))
-            self.seen.intersection_update(dict(calls))
+            if self.journal.update(calls,self.last_num,not path):self.refresh()
             p,d=calls[0] if calls else (None,{})
             state=d.get('State','')
             n=d.get('LineIdentification','') or (self.last_num if state in ('dialing','alerting') else '')
@@ -823,21 +1554,17 @@ else:
             if p!=self.call:
                 self.start=None
                 self.call=p
-            if p and p not in self.seen:
-                self.seen.add(p)
-                kind='Incoming' if incoming else ('Outgoing' if state in ('dialing','alerting') else 'Call')
-                with db:
-                    db.execute('INSERT INTO calls VALUES (?,?,?)',(n,kind,time.strftime('%d %b %Y   %H:%M')))
-                    db.execute('DELETE FROM calls WHERE rowid NOT IN (SELECT rowid FROM calls ORDER BY rowid DESC LIMIT 50)')
-                self.refresh()
+            self.state=state
+            if state=='active':self.start=self.journal.live[p][1]
             who=self.names.get(n,n) or 'Private number'
             if incoming and self.alert!=p:
                 self.alert=p
+            if incoming and self.oldcall!=p and not (self.voip and self.prefs['quiet']=='1'):
                 note=Gio.Notification.new('Incoming call')
                 note.set_body(who)
                 note.set_priority(Gio.NotificationPriority.URGENT)
                 app.send_notification('ring',note)
-                self.win.present()
+                if self.prefs["overlay"]!="1":self.win.present()
             if not incoming and self.alert:
                 self.alert=None
                 app.withdraw_notification('ring')
@@ -845,11 +1572,16 @@ else:
             elapsed=int(time.monotonic()-self.start) if self.start else 0
             timer=f'   {elapsed//60:02d}:{elapsed%60:02d}' if self.start else ''
             self.title.set_text(who if p else ('Ready to call' if path else 'Bluetooth offline'))
-            self.detail.set_text(state.capitalize()+timer if p else 'Bluetooth calling')
+            self.detail.set_text(state.capitalize()+timer+('  ·  Recording' if self.recorder else '') if p else 'Bluetooth calling')
             self.answer.set_visible(incoming)
             self.end.set_label('Reject' if incoming else 'End')
             self.mute.set_visible(state=='active')
             self.audio.set_visible(state=='active' and transport=='idle')
+            self.display_call(p,n,state,who,timer)
+            if state=='active' and transport=='idle' and not self.transfer_once and self.prefs['transfer']=='1' and not self.working:
+                self.transfer_once=True
+                self.run('Activate')
+            if self.voip and self.prefs['quiet']=='1':self.detail.set_text(self.detail.get_text()+'  ·  Meeting quiet mode')
     def activate(a):
         if not hasattr(a,'dialer'):a.dialer=Dialer()
         a.dialer.win.present()
