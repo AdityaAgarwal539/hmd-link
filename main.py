@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Arch Linux: sudo pacman -S --needed python-gobject gtk4 libadwaita pavucontrol python-pyusb libusb
-Run with python main.py. Uses the paired HMD only. No root required.
+"""Arch Linux: sudo pacman -S --needed python-gobject gtk4 libadwaita pavucontrol python-pyusb libusb sudo ksshaskpass noto-fonts
+Run with python main.py. Uses the paired HMD only. USB tasks use sudo -A with ksshaskpass.
 Close hides the window. Quit stops monitoring. Local data in ~/.local/share/hmd-dialer.
 """
-__version__ = "0.0.2"
+__version__ = "0.0.3"
 
 import os, time, sqlite3, re, subprocess, threading, sys
 from pathlib import Path
-import gi
-from gi.repository import Gio, GLib
+
 
 PHONE = os.environ.get('HMD_PHONE','').strip().upper()
 SERVICE = 'org.pipewire.Telephony'
@@ -164,21 +163,50 @@ def storage(dev):
     return match.groups()
 
 
-def decode_body(body):
+def decode_body(body, choice="Auto"):
     compact = b"".join(body.split())
     if not compact:
         return "empty", ""
-    if not re.fullmatch(rb"[a-fA-F0-9]+", compact):
-        try:
-            return "plain UTF-8 (non-hex)", body.decode("utf-8")
-        except UnicodeDecodeError:
-            return "invalid plain UTF-8", ""
-    if len(compact) % 2:
+    ishex = bool(re.fullmatch(rb"[a-fA-F0-9]+", compact))
+    if ishex and len(compact) % 2:
         return "odd hex length", ""
+    raw = bytes.fromhex(compact.decode("ascii")) if ishex else body
+    if choice != "Auto":
+        try:
+            return choice, raw.decode(choice).lstrip("\ufeff")
+        except UnicodeError:
+            return "invalid " + choice, ""
+    if raw.startswith((b"\xfe\xff", b"\xff\xfe")):
+        try:
+            return "UTF-16 BOM", raw.decode("utf-16")
+        except UnicodeError:
+            return "invalid UTF-16", ""
     try:
-        return "hex UTF-8", bytes.fromhex(compact.decode("ascii")).decode("utf-8")
-    except UnicodeDecodeError:
-        return "invalid UTF-8 in hex", ""
+        utf = raw.decode("utf-8-sig")
+    except UnicodeError:
+        utf = None
+    # UCS-2 Hindi can look like ASCII tabs followed by punctuation.
+    # Prefer ordinary clean UTF-8. Only guess UTF-16 when there is evidence.
+    if utf is not None and not any(ord(c)<32 and c not in "\r\n\t" for c in utf) and raw.count(9)<2:
+        return ("hex UTF-8" if ishex else "plain UTF-8"), utf
+    candidates=[]
+    for codec in ("utf-16-be","utf-16-le"):
+        try:
+            text = raw.decode(codec)
+        except UnicodeError:
+            continue
+        if not text or any(not c.isprintable() and c not in "\r\n\t\u200c\u200d" for c in text):
+            continue
+        indic = sum("\u0900" <= c <= "\u097f" for c in text)
+        ascii_count = sum(c.isascii() for c in text)
+        if (indic and (indic+ascii_count)*2 >= len(text)) or ascii_count == len(text):
+            candidates.append((2*indic+ascii_count,codec,text))
+    if candidates:
+        _,codec,text=max(candidates,key=lambda v:v[0])
+        return "estimated "+codec, text
+    if utf and all(c.isprintable() or c in "\r\n\t" for c in utf):
+        return "UTF-8",utf
+    return "unknown encoding",""
 
 
 def safe(text):
@@ -303,6 +331,51 @@ def access(task):
         finally:
             usb.util.dispose_resources(dev)
 
+
+SCRIPT = Path(__file__).resolve()
+
+def usb_job(task):
+    key={probe:"inbox",network:"network",airtel:"airtel"}[task]
+    if not Path('/usr/bin/sudo').exists():
+        raise RuntimeError('Install sudo for USB access.')
+    helper=next((p for p in ('/usr/bin/ksshaskpass','/usr/bin/ssh-askpass','/usr/bin/lxqt-openssh-askpass') if os.access(p,os.X_OK)),None)
+    if not helper:
+        raise RuntimeError('Install ksshaskpass for the USB password prompt.')
+    env=dict(os.environ,SUDO_ASKPASS=helper)
+    # sudo prompts via an external helper. Never read or save a password.
+    cmd=['/usr/bin/sudo','-A','-p','HMD Dialer USB '+key+' — password for %p: ',
+         '--','/usr/bin/python3','-I',str(SCRIPT),'--usb-worker',key]
+    p=subprocess.run(cmd,env=env,cwd='/',stdin=subprocess.DEVNULL,
+                     stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    if p.returncode:
+        raise RuntimeError('USB authorization cancelled or failed. Check sudo permissions and askpass.')
+    try:
+        result=json.loads(p.stdout)
+    except ValueError:
+        raise RuntimeError('Invalid USB worker response.')
+    if 'error' in result:
+        raise RuntimeError(result['error'])
+    return result['data']
+
+
+def worker_main(key):
+    if os.geteuid()!=0 or not sys.flags.isolated:
+        raise SystemExit('Use the desktop app for USB tasks.')
+    tasks={'inbox':probe,'network':network,'airtel':airtel}
+    if key not in tasks: raise SystemExit('Unknown USB task')
+    try:
+        reply={'data':access(tasks[key])}
+    except Exception as exc:
+        reply={'error':str(exc) or 'USB request failed.'}
+    print(json.dumps(reply,ensure_ascii=True))
+
+
+if __name__=='__main__' and len(sys.argv)==3 and sys.argv[1]=='--usb-worker':
+    worker_main(sys.argv[2])
+    raise SystemExit(0)
+
+import gi
+from gi.repository import Gio, GLib
 
 if __name__!='__main__': pass
 else:
@@ -434,6 +507,9 @@ else:
             self.otp=Gtk.CheckButton(label='Possible OTPs only · Codes may have expired')
             self.otp.connect('toggled',lambda *_:self.render())
             sms.append(self.otp)
+            self.problem=Gtk.CheckButton(label='Show estimated or undecoded records only')
+            self.problem.connect('toggled',lambda *_:self.render())
+            sms.append(self.problem)
             self.count=label('Load previously read SMS to begin.','dim-label')
             sms.append(self.count)
             self.listing=box()
@@ -455,12 +531,11 @@ else:
             if self.busy:return
             self.busy=True
             for b in self.usbbuttons+[self.quit]:b.set_sensitive(False)
-            self.progress.set_text('USB · Working… Keep the cable connected.')
+            self.progress.set_text('USB · Approve sudo if prompted. Keep the cable connected.')
             def worker():
-                try: result=access(task)
+                try: result=usb_job(task)
                 except Exception as e:
                     msg=str(e)
-                    if getattr(e,'errno',None)==13:msg='USB permission denied. Install the HMD udev rule and reconnect.'
                     GLib.idle_add(self.finishusb,task,None,msg)
                 else:GLib.idle_add(self.finishusb,task,result,None)
             threading.Thread(target=worker,daemon=False).start()
@@ -473,7 +548,7 @@ else:
             msg='Updated '+time.strftime('%H:%M:%S')
             if task is probe:
                 self.rows,usage=result
-                msg+='  ·  '+usage
+                msg+='  ·  '+usage+f'  ·  {sum(not r["text"] for r in self.rows)} without text'
                 self.render()
             elif task is network:
                 while self.stats.get_first_child(): self.stats.remove(self.stats.get_first_child())
@@ -501,7 +576,8 @@ else:
             while self.listing.get_first_child():self.listing.remove(self.listing.get_first_child())
             q=self.query.get_text().casefold()
             rows=[r for r in self.rows if q in (r['sender']+' '+r['text']).casefold() and
-                  (not self.otp.get_active() or code_for(r['text']))]
+                  (not self.otp.get_active() or code_for(r['text'])) and
+                  (not self.problem.get_active() or 'UTF-8' not in r['kind'])]
             self.count.set_text(f'{len(rows)} matches  ·  {len(self.rows)} loaded')
             self.more.set_visible(len(rows)>limit)
             for r in rows[:limit]:
@@ -519,7 +595,22 @@ else:
                 body.set_selectable(True)
                 body.set_xalign(0)
                 card.append(body)
-                code=code_for(r['text'])
+                opts=['Auto','utf-16-be','utf-16-le','utf-8','latin-1']
+                line=box(False)
+                pick=Gtk.DropDown.new_from_strings(opts)
+                detail=label(r['kind'],'caption')
+                def change(widget,prop,record=r,out=body,note=detail,choices=opts):
+                    kind,text=decode_body(bytes.fromhex(record['raw']),choices[widget.get_selected()])
+                    note.set_text(kind)
+                    out.set_text(text.replace(chr(0),'�') or '[Cannot decode]')
+                pick.connect('notify::selected',change)
+                line.append(pick)
+                line.append(detail)
+                expander=Gtk.Expander(label='Try another encoding · '+r['kind'])
+                expander.set_child(line)
+                expander.set_expanded(not bool(r['text']))
+                card.append(expander)
+                code=code_for(r['text']) if 'UTF-8' in r['kind'] else ""
                 if code:card.append(button('Copy possible OTP',lambda c=code:self.win.get_clipboard().set(c)))
                 self.listing.append(frame)
 

@@ -1,8 +1,8 @@
 # HMD Dialer Plus
 
-**Version 0.0.2** · Linux · Python · [MIT license](LICENSE)
+**Version 0.0.3** · Linux · Python · [MIT license](LICENSE)
 
-Introduced HMD Dialer Plus with USB messages and network diagnostics. This historical build uses PipeWire Telephony for Bluetooth calls.
+Added graphical USB authorization, Hindi decoding and manual encoding selection. This historical build uses PipeWire Telephony for Bluetooth calls.
 
 ## Setup
 
