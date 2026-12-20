@@ -3,7 +3,7 @@
 Run with python main.py. Uses the paired HMD only. USB tasks use sudo -A with ksshaskpass.
 Close hides the window. Quit stops monitoring. Local data in ~/.local/share/hmd-dialer.
 """
-__version__ = "0.0.3"
+__version__ = "0.0.4"
 
 import os, time, sqlite3, re, subprocess, threading, sys
 from pathlib import Path
@@ -213,8 +213,113 @@ def safe(text):
     return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text)
 
 
-def read_previous(dev):
-    cmd = 'AT+CMGL="REC READ"'
+def metadata(pdu, length):
+    # CMGL length excludes the SMS centre address.
+    if len(pdu) != length:
+        if len(pdu) != length+1+pdu[0]:
+            raise ValueError
+        pdu=pdu[1+pdu[0]:]
+    if pdu[0]&3: raise ValueError
+    idx=3+(pdu[1]+1)//2
+    address=pdu[1:idx].hex()
+    dcs=pdu[idx+1]
+    size=pdu[idx+9]
+    data=pdu[idx+10:]
+    header=0
+    ref=None
+    if pdu[0]&64:
+        header=data[0]+1
+        if header>len(data): raise ValueError
+        i=1
+        while i<header:
+            tag,n=data[i:i+2]
+            i+=2
+            block=data[i:i+n]
+            i+=n
+            if i>header: raise ValueError
+            if tag in (0,8):
+                if ref or n!=(3 if tag==0 else 4): raise ValueError
+                total,seq=block[-2:]
+                if not 1<=seq<=total: raise ValueError
+                ref=(block[:-2].hex(),total,seq)
+    ucs=((dcs&0xec)==8 or dcs>>4==14)
+    if ucs and not header<=size<=len(data): raise ValueError
+    return address,dcs,ref,data[header:size] if ucs else None
+
+
+def assemble(rows,meta):
+    groups={}
+    output=[]
+    for row in rows:
+        item=meta.get(row['slot'])
+        if item is None:
+            row['parts']='Headers unavailable · may be partial'
+            row['check']=True
+            output.append(row)
+            continue
+        address,dcs,ref,payload=item
+        if payload is not None:
+            try:
+                row['text']=payload.decode('utf-16-be')
+                row['kind']='UCS-2'
+                row['pdu_text_hex']=payload.hex()
+            except UnicodeError:
+                pass
+        if not ref:
+            output.append(row)
+            continue
+        ident,total,seq=ref
+        key=(address,row['sender'],dcs,ident,total)
+        groups.setdefault(key,[]).append((seq,row,payload))
+    for key,items in groups.items():
+        items.sort(key=lambda x:x[0])
+        total=key[-1]
+        times=[datekey(r['stamp']) for _,r,_ in items]
+        unique=len(set(i for i,_,_ in items))==len(items)
+        close=max(times)-min(times)<=3600
+        if not unique or not close or len(items)!=total:
+            for i,r,_ in items:
+                r['parts']=f'Part {i}/{total} · '+('incomplete' if unique and close else 'ambiguous')
+                r['check']=True
+                output.append(r)
+            continue
+        pieces=[r for _,r,_ in items]
+        merged=dict(pieces[0])
+        text=None
+        if all(b is not None for _,_,b in items):
+            try:
+                text=b''.join(b for _,_,b in items).decode('utf-16-be')
+                merged['kind']='UCS-2'
+            except UnicodeError: pass
+        if not text and all(r['text'] for r in pieces):
+            text=''.join(r['text'] for r in pieces)
+            merged['kind']=' + '.join(dict.fromkeys(r['kind'] for r in pieces))
+        if not text:
+            for i,r,_ in items:
+                r['parts']=f'Part {i}/{total} · decoding incomplete'
+                r['check']=True
+                output.append(r)
+            continue
+        merged.update(text=text,segments=pieces,parts=f'{total} parts joined',
+                      slot=', '.join(str(r['slot']) for r in pieces))
+        merged.pop('raw',None)
+        merged.pop('pdu_text_hex',None)
+        output.append(merged)
+    return sorted(output,key=lambda r:datekey(r['stamp']),reverse=True)
+
+
+def redisplay(record,choice):
+    if choice=='Auto': return record['kind'],record['text']
+    texts=[]
+    for piece in record.get('segments',[record]):
+        kind,text=decode_body(bytes.fromhex(piece['raw']),choice)
+        if not text: return kind,''
+        texts.append(text)
+    return choice,''.join(texts)
+
+
+def read_previous(dev,pdu=False):
+    cmd = 'AT+CMGL=1' if pdu else 'AT+CMGL="REC READ"'
     time.sleep(0.5)
     packet = (cmd + "\r").encode("ascii")
     if dev.write(EP_OUT, packet, timeout=3000) != len(packet):
@@ -247,6 +352,17 @@ def read_previous(dev):
     headers = list(re.finditer(rb'(?m)^\+CMGL:[^\n]*', data))
     if not headers and data.strip() not in (b"", cmd.encode()):
         raise RuntimeError("Unexpected response. Private data suppressed.")
+    if pdu:
+        result={}
+        for index,h in enumerate(headers):
+            m=re.fullmatch(rb'\+CMGL:\s*(\d+),\s*1\s*,.*,\s*(\d+)\s*',h[0])
+            if not m: continue
+            stop=headers[index+1].start() if index+1<len(headers) else len(data)
+            try:
+                blob=bytes.fromhex(data[h.end():stop].decode('ascii'))
+                result[int(m[1])]=metadata(blob,int(m[2]))
+            except (ValueError,IndexError): continue
+        return result
     rows = []
     for index, header in enumerate(headers):
         match = re.match(rb'^\+CMGL:\s*(\d{1,4})\s*,\s*"?REC READ"?\s*,', header[0])
@@ -277,10 +393,18 @@ def probe(dev):
         name, used, capacity = storage(dev)
         if name != "ME":
             raise RuntimeError("Phone memory selection was not confirmed")
-        if mode != "1":
-            undo.append((f"AT+CMGF={mode}", mode))
-            send(dev, "AT+CMGF=1")
-        return read_previous(dev), f"{used}/{capacity} slots used"
+        undo.append((f"AT+CMGF={mode}", mode))
+        send(dev,"AT+CMGF=1")
+        rows=read_previous(dev)
+        try:
+            send(dev,"AT+CMGF=0")
+            meta=read_previous(dev,True)
+        except Rejected:
+            meta={}
+        messages=assemble(rows,meta)
+        joined=sum('segments' in r for r in messages)
+        check=sum(bool(r.get('check')) for r in messages)
+        return messages,f"{used}/{capacity} slots · {joined} joined · {check} unverified or partial"
     finally:
         for cmd, expected in reversed(undo):
             try:
@@ -492,7 +616,7 @@ else:
                 self.usbbuttons.append(b)
                 return b
             sms.append(label('Read messages','title-2'))
-            sms.append(label('Phone memory · Newest first · Multipart texts appear as separate records.','caption'))
+            sms.append(label('Phone memory · Newest first · Verified parts are joined in SMS sequence order.','caption'))
             row=box(False)
             row.append(taskbutton('Load from USB',probe))
             self.export=button('Save plaintext JSON',self.backup)
@@ -507,7 +631,7 @@ else:
             self.otp=Gtk.CheckButton(label='Possible OTPs only · Codes may have expired')
             self.otp.connect('toggled',lambda *_:self.render())
             sms.append(self.otp)
-            self.problem=Gtk.CheckButton(label='Show estimated or undecoded records only')
+            self.problem=Gtk.CheckButton(label='Show incomplete, uncertain or undecoded records')
             self.problem.connect('toggled',lambda *_:self.render())
             sms.append(self.problem)
             self.count=label('Load previously read SMS to begin.','dim-label')
@@ -577,7 +701,7 @@ else:
             q=self.query.get_text().casefold()
             rows=[r for r in self.rows if q in (r['sender']+' '+r['text']).casefold() and
                   (not self.otp.get_active() or code_for(r['text'])) and
-                  (not self.problem.get_active() or 'UTF-8' not in r['kind'])]
+                  (not self.problem.get_active() or r.get('check') or r['kind'] not in ('hex UTF-8','plain UTF-8','UCS-2'))]
             self.count.set_text(f'{len(rows)} matches  ·  {len(self.rows)} loaded')
             self.more.set_visible(len(rows)>limit)
             for r in rows[:limit]:
@@ -587,7 +711,7 @@ else:
                 head=label(r['sender'] or 'Unknown','heading')
                 head.set_xalign(0)
                 card.append(head)
-                stamp=label(r['stamp']+'   ·   Slot '+str(r['slot']),'dim-label')
+                stamp=label(r['stamp']+'   ·   Slot '+str(r['slot'])+'   '+r.get('parts',''),'dim-label')
                 stamp.set_xalign(0)
                 card.append(stamp)
                 body=label(r['text'].replace(chr(0),'�') or '['+r['kind']+']')
@@ -600,7 +724,7 @@ else:
                 pick=Gtk.DropDown.new_from_strings(opts)
                 detail=label(r['kind'],'caption')
                 def change(widget,prop,record=r,out=body,note=detail,choices=opts):
-                    kind,text=decode_body(bytes.fromhex(record['raw']),choices[widget.get_selected()])
+                    kind,text=redisplay(record,choices[widget.get_selected()])
                     note.set_text(kind)
                     out.set_text(text.replace(chr(0),'�') or '[Cannot decode]')
                 pick.connect('notify::selected',change)
@@ -610,7 +734,7 @@ else:
                 expander.set_child(line)
                 expander.set_expanded(not bool(r['text']))
                 card.append(expander)
-                code=code_for(r['text']) if 'UTF-8' in r['kind'] else ""
+                code=code_for(r['text']) if not r.get('check') and 'UTF-8' in r['kind'] else ""
                 if code:card.append(button('Copy possible OTP',lambda c=code:self.win.get_clipboard().set(c)))
                 self.listing.append(frame)
 

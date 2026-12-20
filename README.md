@@ -1,8 +1,8 @@
 # HMD Dialer Plus
 
-**Version 0.0.3** · Linux · Python · [MIT license](LICENSE)
+**Version 0.0.4** · Linux · Python · [MIT license](LICENSE)
 
-Added graphical USB authorization, Hindi decoding and manual encoding selection. This historical build uses PipeWire Telephony for Bluetooth calls.
+Added multipart SMS reconstruction using PDU headers. This historical build uses PipeWire Telephony for Bluetooth calls.
 
 ## Setup
 
@@ -21,3 +21,5 @@ For USB features, choose **PC Connecting** on the HMD Touch 4G. Keep the cable c
 ## Local data
 
 Versions share `~/.local/share/hmd-dialer/`. Back up your data before running older versions, which can prune call history. Keep personal data and Bluetooth addresses out of source control. This snapshot has been sanitized for publication.
+
+See the [changelog](CHANGELOG.md) for changes through this version.
