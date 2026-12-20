@@ -1,8 +1,8 @@
-# HMD Dialer
+# HMD Dialer Plus
 
-**Version 0.0.1** · Linux · Python · [MIT license](LICENSE)
+**Version 0.0.2** · Linux · Python · [MIT license](LICENSE)
 
-Released the initial Bluetooth dialer with local contacts and recent calls. This historical build uses PipeWire Telephony for Bluetooth calls.
+Introduced HMD Dialer Plus with USB messages and network diagnostics. This historical build uses PipeWire Telephony for Bluetooth calls.
 
 ## Setup
 
@@ -15,6 +15,8 @@ read -r -p 'Paired phone address: ' HMD_PHONE
 HMD_PHONE="$HMD_PHONE" python3 main.py
 unset HMD_PHONE
 ```
+
+For USB features, choose **PC Connecting** on the HMD Touch 4G. Keep the cable connected until settings restoration finishes.
 
 ## Local data
 
